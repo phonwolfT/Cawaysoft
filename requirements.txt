@@ -1,0 +1,28 @@
+# Repositorio de PyTorch con aceleración CUDA para tu GPU RTX 3060
+--extra-index-url https://download.pytorch.org/whl/cu121
+
+# Deep Learning y Aceleración GPU
+torch
+torchvision
+
+# Compatibilidad básica
+numpy<2.0.0
+
+# Modelos y Detección de Defectos
+ultralytics==8.3.241
+sahi>=0.11.36
+pycocotools>=2.0.11
+
+# Interfaz Gráfica y Visión
+PyQt6==6.10.1
+opencv-python>=4.8.0.00,<4.11
+
+# Procesamiento de Datos y Utilidades
+pandas>=2.0.0
+python-dotenv==1.2.1
+reportlab==4.4.10
+fpdf2>=2.8.0
+roboflow==1.2.13
+
+# Comunicación Industrial con PLC Siemens
+python-snap7>=3.0.0

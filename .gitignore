@@ -1,0 +1,29 @@
+# Variables de entorno y credenciales
+.env
+.env.*
+*.env
+
+# Modelos pesados de IA (PyTorch / YOLO / ONNX / etc.)
+models/*.pt
+models/*.pth
+models/*.onnx
+models/*.engine
+*.pt
+*.pth
+
+# Python cache y entornos virtuales
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Reportes y archivos generados en ejecucion
+output/
+
+# Archivos del sistema / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

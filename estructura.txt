@@ -1,0 +1,37 @@
+d:\clothes-failures-detection\cawaysoft/
+│
+├── core/                           # 🧠 LÓGICA PURA, IA Y METROLOGÍA (Cero UI)
+│   ├── ai/
+│   │   ├── pose_detector.py        # Clase PoseDetector: Inferencia 2 etapas (YOLO best.pt)
+│   │   └── defect_detector.py      # Clase DefectDetector: SAHI por parches (bestdefect.pt)
+│   ├── vision/
+│   │   ├── homography.py           # HomographyManager: ArUco, matriz M y conversión a cm
+│   │   └── measurements.py         # MeasurementEngine: Cálculo de cotas y dibujado de overlays
+│   └── data_manager.py             # DataManager: Tolerancias, validación Aprobado/Rechazado y CSV
+│
+├── hardware/                       # 🔌 CAPA DE DISPOSITIVOS Y SIMULACIÓN
+│   ├── camera/
+│   │   ├── base_camera.py          # Interfaz base de cámara (QThread con señales)
+│   │   ├── hik_camera.py           # Driver oficial Hikrobot (MvImport)
+│   │   └── mock_camera.py          # Simulador de cámara (usa las fotos reales de output/dataset)
+│   └── plc/
+│       ├── plc_client.py           # Cliente Ethernet con PLC Siemens vía snap7
+│       └── mock_plc.py             # Simulador de PLC para pruebas en laptop
+│
+├── ui/                             # 🖥️ CAPA DE PRESENTACIÓN VISUAL
+│   ├── components/                 # Componentes aislados y reutilizables
+│   │   ├── camera_viewer.py        # Visor de video de alta velocidad con HUD y aspect ratio
+│   │   ├── metrics_card.py         # Tarjetas Dashboard (Total, Aprobadas, Revisión, Rechazadas)
+│   │   ├── measurements_table.py   # Tabla estilizada de cotas con estados ✅ / ❌
+│   │   ├── control_panel.py        # Panel de ciclo (Botón Disparo, Origen Cámara, Tallas)
+│   │   └── status_bar.py           # Barra superior con LEDs de estado (Cámara, PLC, GPU, Modelos)
+│   ├── styles/
+│   │   ├── colors.py               # Paleta de colores centralizada
+│   │   └── theme.qss               # Tema oscuro industrial moderno (estilo software de alta gama)
+│   └── main_window.py              # Ventana principal: Ensambla los componentes de forma limpia
+│
+├── assets/
+│   └── dimensions.csv              # Tabla de medidas y tolerancias de referencia
+│
+├── app.py                          # 🚀 Punto de entrada limpio (35 líneas)
+└── run.bat                         # ⚡ Lanzador directo para Windows

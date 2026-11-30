@@ -1,0 +1,9 @@
+genero,talla,ancho_pecho,tol_pecho,ancho_cuello,tol_cuello,largo_manga,tol_largo_manga,sisa,tol_sisa,punio,tol_punio
+Femenino,S,46,1,16,0,52,0,21,1,9,0.5
+Femenino,M,48,1,17,0,53,0,21,1,10,0.5
+Femenino,L,51,1,18,0,55,0,22,1,10,0.5
+Femenino,XL,53,1,18,0,56,0,22,1,10,0.5
+Masculino,S,52,1,18,0.5,55,1,24,0.5,9,0.5
+Masculino,M,54,1,18,0.5,56,1,25,0.5,10,0.5
+Masculino,L,56,1,19,0.5,57,1,26,0.5,10,0.5
+Masculino,XL,58,1,19,0.5,58,1,27,0.5,11,0.5

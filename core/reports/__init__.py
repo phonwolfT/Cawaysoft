@@ -1,0 +1,1 @@
+from .pdf_genrator import QualityReportGenerator, generate_quality_report
