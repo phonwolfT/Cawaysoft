@@ -109,9 +109,9 @@ class SettingsPage(QWidget):
         self.capture_mode.changed.connect(self.capture_mode_changed.emit)
         cam.body.addLayout(_row("Captura", self.capture_mode))
 
-        self.edit_exposure = QLineEdit("10000")
-        self.edit_gain = QLineEdit("0")
-        self.edit_gamma = QLineEdit("1.0")
+        self.edit_exposure = QLineEdit("16667")
+        self.edit_gain = QLineEdit("3.0")
+        self.edit_gamma = QLineEdit("0.45")
         cam.body.addLayout(_row("Exposición (µs)", self.edit_exposure))
         cam.body.addLayout(_row("Ganancia (dB)", self.edit_gain))
         cam.body.addLayout(_row("Gamma", self.edit_gamma))

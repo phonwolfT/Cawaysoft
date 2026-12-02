@@ -1,7 +1,7 @@
 import os
 import sys
 import time
-from ctypes import POINTER, byref, c_ubyte, cast, memset, sizeof, string_at
+from ctypes import POINTER, byref, c_bool, c_ubyte, cast, memset, sizeof, string_at
 from threading import Lock
 from typing import Dict, List, Optional, Tuple
 
@@ -56,6 +56,12 @@ _PIXEL_MONO8 = 0x01080001
 _PIXEL_RGB8_PACKED = 0x02180014
 _PIXEL_BGR8_PACKED = 0x02180015
 
+# Valores por defecto al conectar la cámara (iluminación óptima)
+DEFAULT_FRAME_RATE = 25.6
+DEFAULT_EXPOSURE_TIME = 16667.0   # µs (~16.67 ms)
+DEFAULT_GAIN = 3.0                # dB
+DEFAULT_GAMMA = 0.45              # < 1.0 aclara la imagen
+
 
 def _decode_c_str(buf) -> str:
     """Decodifica arreglos ctypes de bytes/c_ubyte terminados en nulo."""
@@ -76,6 +82,10 @@ class HikCamera(BaseCamera):
         self.device_list = MV_CC_DEVICE_INFO_LIST() if HIK_AVAILABLE else None
         self.device_names: List[str] = []
         self.is_grabbing = False
+        self.frame_rate = DEFAULT_FRAME_RATE
+        self.exposure_time = DEFAULT_EXPOSURE_TIME
+        self.gain = DEFAULT_GAIN
+        self.gamma = DEFAULT_GAMMA
         self._grab_lock = Lock()
         self._frame_lock = Lock()
         self._latest_frame: Optional[np.ndarray] = None
@@ -199,8 +209,23 @@ class HikCamera(BaseCamera):
 
             self.is_connected = True
             self.last_error = ""
-            # Aplicar modo de captura actual e iniciar grabbing
-            self.set_capture_mode(self.capture_mode)
+
+            # Secuencia exacta al conectar:
+            # 1) Configurar modo de disparo (sin iniciar grabbing aún)
+            self._configure_trigger_mode(self.capture_mode)
+            # 2) Aplicar parámetros de iluminación inmediatamente al conectar (antes de iniciar stream)
+            self.set_parameters(
+                self.exposure_time,
+                self.gain,
+                self.gamma,
+                frame_rate=self.frame_rate,
+            )
+            # 3) Iniciar adquisición / hilo de captura
+            with self._grab_lock:
+                self._ensure_grabbing()
+            if self.capture_mode.lower().startswith("continua"):
+                self.start_stream()
+
             name = (
                 self.device_names[self.device_index]
                 if self.device_index < len(self.device_names)
@@ -267,15 +292,8 @@ class HikCamera(BaseCamera):
             self.is_running = False
             self.wait(1500)
 
-    def set_capture_mode(self, mode: str) -> Tuple[bool, str]:
-        """Configura modo 'Continua' (TriggerMode=Off) o 'Por disparo' (TriggerMode=On, Software)."""
-        self.capture_mode = mode
-        if not self.is_connected or self.cam_obj is None:
-            return True, f"Modo pendiente: {mode}"
-
-        # Detener hilo de streaming continuo antes de cambiar parámetros de disparo
-        self.stop_stream()
-
+    def _configure_trigger_mode(self, mode: str) -> Tuple[bool, str]:
+        """Configura TriggerMode / TriggerSource en la cámara sin iniciar aún el grabbing."""
         trig_off = globals().get("MV_TRIGGER_MODE_OFF", 0)
         trig_on = globals().get("MV_TRIGGER_MODE_ON", 1)
         trig_sw = globals().get("MV_TRIGGER_SOURCE_SOFTWARE", 7)
@@ -291,8 +309,6 @@ class HikCamera(BaseCamera):
                     if ret != 0:
                         self.last_error = f"No se pudo activar modo continuo (0x{ret & 0xFFFFFFFF:X})"
                         return False, self.last_error
-                    if not self._ensure_grabbing():
-                        return False, self.last_error
                 else:
                     ret = self.cam_obj.MV_CC_SetEnumValue("TriggerMode", trig_on)
                     if ret != 0:
@@ -302,10 +318,28 @@ class HikCamera(BaseCamera):
                     if ret_src != 0:
                         self.last_error = f"No se pudo fijar disparo por software (0x{ret_src & 0xFFFFFFFF:X})"
                         return False, self.last_error
-                    if not self._ensure_grabbing():
-                        return False, self.last_error
             except Exception as e:
                 self.last_error = f"Error cambiando modo de captura: {e}"
+                return False, self.last_error
+
+        self.last_error = ""
+        return True, f"Captura configurada: {mode}"
+
+    def set_capture_mode(self, mode: str) -> Tuple[bool, str]:
+        """Configura modo 'Continua' (TriggerMode=Off) o 'Por disparo' (TriggerMode=On, Software)."""
+        self.capture_mode = mode
+        if not self.is_connected or self.cam_obj is None:
+            return True, f"Modo pendiente: {mode}"
+
+        # Detener hilo de streaming continuo antes de cambiar parámetros de disparo
+        self.stop_stream()
+
+        ok, msg = self._configure_trigger_mode(mode)
+        if not ok:
+            return False, msg
+
+        with self._grab_lock:
+            if not self._ensure_grabbing():
                 return False, self.last_error
 
         if mode.lower().startswith("continua"):
@@ -351,9 +385,19 @@ class HikCamera(BaseCamera):
         return True, params, msg
 
     def set_parameters(
-        self, exposicion: float, ganancia: float, gamma: float
+        self,
+        exposicion: float = DEFAULT_EXPOSURE_TIME,
+        ganancia: float = DEFAULT_GAIN,
+        gamma: float = DEFAULT_GAMMA,
+        frame_rate: Optional[float] = None,
     ) -> Tuple[bool, str]:
-        """Escribe Exposición (µs), Ganancia (dB) y Gamma en la cámara conectada."""
+        """Escribe Exposición (µs), Ganancia (dB), Gamma (modo User) y FPS en la cámara conectada."""
+        fps = float(self.frame_rate if frame_rate is None else frame_rate)
+        self.exposure_time = float(exposicion)
+        self.gain = float(ganancia)
+        self.gamma = float(gamma)
+        self.frame_rate = fps
+
         if not self.is_connected or self.cam_obj is None:
             msg = "Cámara Hikrobot no conectada"
             self.last_error = msg
@@ -361,30 +405,42 @@ class HikCamera(BaseCamera):
 
         errors: List[str] = []
         with self._grab_lock:
-            # Desactivar modos automáticos antes de escribir valores manuales
+            # 1. Desactivar modos automáticos y activar Gamma en modo "User" (clave para evitar imagen oscura)
             try:
                 self.cam_obj.MV_CC_SetEnumValue("ExposureAuto", 0)
             except Exception:
                 pass
-            ret_exp = self.cam_obj.MV_CC_SetFloatValue("ExposureTime", float(exposicion))
-            if ret_exp != 0:
-                errors.append(f"Exposición (0x{ret_exp & 0xFFFFFFFF:X})")
-
             try:
                 self.cam_obj.MV_CC_SetEnumValue("GainAuto", 0)
             except Exception:
                 pass
-            ret_gain = self.cam_obj.MV_CC_SetFloatValue("Gain", float(ganancia))
+            try:
+                self.cam_obj.MV_CC_SetBoolValue("GammaEnable", c_bool(True))
+                self.cam_obj.MV_CC_SetStringValue("GammaSelector", "User")
+            except Exception:
+                pass
+
+            # 2. Aplicar Exposición, Ganancia, Gamma y FPS
+            ret_exp = self.cam_obj.MV_CC_SetFloatValue("ExposureTime", self.exposure_time)
+            if ret_exp != 0:
+                errors.append(f"Exposición (0x{ret_exp & 0xFFFFFFFF:X})")
+
+            ret_gain = self.cam_obj.MV_CC_SetFloatValue("Gain", self.gain)
             if ret_gain != 0:
                 errors.append(f"Ganancia (0x{ret_gain & 0xFFFFFFFF:X})")
 
-            try:
-                self.cam_obj.MV_CC_SetBoolValue("GammaEnable", True)
-            except Exception:
-                pass
-            ret_gamma = self.cam_obj.MV_CC_SetFloatValue("Gamma", float(gamma))
+            ret_gamma = self.cam_obj.MV_CC_SetFloatValue("Gamma", self.gamma)
             if ret_gamma != 0:
                 errors.append(f"Gamma (0x{ret_gamma & 0xFFFFFFFF:X})")
+
+            try:
+                self.cam_obj.MV_CC_SetBoolValue("AcquisitionFrameRateEnable", c_bool(True))
+            except Exception:
+                pass
+            try:
+                self.cam_obj.MV_CC_SetFloatValue("AcquisitionFrameRate", self.frame_rate)
+            except Exception:
+                pass
 
         if errors:
             msg = "Error aplicando: " + ", ".join(errors)
@@ -393,6 +449,17 @@ class HikCamera(BaseCamera):
 
         self.last_error = ""
         return True, "Parámetros aplicados en cámara"
+
+    @staticmethod
+    def color_numpy(data, width: int, height: int) -> np.ndarray:
+        """Reconstruye una imagen RGB (H, W, 3) desde un buffer RGB8_Packed."""
+        n = int(width * height * 3)
+        data_ = np.frombuffer(data, count=n, dtype=np.uint8, offset=0)
+        num_array = np.zeros((height, width, 3), dtype=np.uint8)
+        num_array[:, :, 0] = data_[0:n:3].reshape(height, width)
+        num_array[:, :, 1] = data_[1:n:3].reshape(height, width)
+        num_array[:, :, 2] = data_[2:n:3].reshape(height, width)
+        return num_array
 
     def _convert_frame_to_bgr(self, st_frame) -> Optional[np.ndarray]:
         """Convierte un MV_FRAME_OUT de Hikrobot a imagen OpenCV BGR (uint8)."""
@@ -409,22 +476,22 @@ class HikCamera(BaseCamera):
         rgb_type = globals().get("PixelType_Gvsp_RGB8_Packed", _PIXEL_RGB8_PACKED)
         mono_type = globals().get("PixelType_Gvsp_Mono8", _PIXEL_MONO8)
 
-        # Rutas rápidas sin conversión SDK
+        # Rutas rápidas si la cámara entrega RGB8_Packed, BGR8_Packed o Mono8 directo
+        if pixel_type == rgb_type and frame_len >= width * height * 3:
+            raw = string_at(st_frame.pBufAddr, width * height * 3)
+            rgb = self.color_numpy(raw, width, height)
+            return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+
         if pixel_type == bgr_type and frame_len >= width * height * 3:
             raw = string_at(st_frame.pBufAddr, width * height * 3)
             return np.frombuffer(raw, dtype=np.uint8).reshape((height, width, 3)).copy()
-
-        if pixel_type == rgb_type and frame_len >= width * height * 3:
-            raw = string_at(st_frame.pBufAddr, width * height * 3)
-            rgb = np.frombuffer(raw, dtype=np.uint8).reshape((height, width, 3))
-            return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
 
         if pixel_type == mono_type and frame_len >= width * height:
             raw = string_at(st_frame.pBufAddr, width * height)
             gray = np.frombuffer(raw, dtype=np.uint8).reshape((height, width))
             return cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
 
-        # Conversión universal usando MVS SDK (Bayer, YUV, 10/12-bit, etc.)
+        # Conversión universal usando MVS SDK a RGB8_Packed -> BGR para OpenCV
         if "MV_CC_PIXEL_CONVERT_PARAM" in globals():
             dst_size = width * height * 3
             dst_buf = (c_ubyte * dst_size)()
@@ -432,16 +499,17 @@ class HikCamera(BaseCamera):
             memset(byref(st_convert), 0, sizeof(MV_CC_PIXEL_CONVERT_PARAM))
             st_convert.nWidth = width
             st_convert.nHeight = height
-            st_convert.pSrcData = st_frame.pBufAddr
+            st_convert.pSrcData = cast(st_frame.pBufAddr, POINTER(c_ubyte))
             st_convert.nSrcDataLen = frame_len
             st_convert.enSrcPixelType = pixel_type
-            st_convert.enDstPixelType = bgr_type
+            st_convert.enDstPixelType = rgb_type
             st_convert.pDstBuffer = dst_buf
             st_convert.nDstBufferSize = dst_size
 
             ret = self.cam_obj.MV_CC_ConvertPixelType(st_convert)
             if ret == 0:
-                return np.frombuffer(dst_buf, dtype=np.uint8).reshape((height, width, 3)).copy()
+                rgb = self.color_numpy(dst_buf, width, height)
+                return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
 
         return None
 

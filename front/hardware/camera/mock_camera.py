@@ -18,9 +18,9 @@ class MockCamera(BaseCamera):
         self.current_idx = 0
         self.interval = 1.0 / 25.0  # ~25 FPS
         self._params: Dict[str, float] = {
-            "exposicion": 10000.0,
-            "ganancia": 0.0,
-            "gamma": 1.0,
+            "exposicion": 16667.0,
+            "ganancia": 3.0,
+            "gamma": 0.45,
         }
 
     def _load_samples(self):
@@ -92,7 +92,11 @@ class MockCamera(BaseCamera):
         return True, dict(self._params), "Parámetros simulados obtenidos"
 
     def set_parameters(
-        self, exposicion: float, ganancia: float, gamma: float
+        self,
+        exposicion: float,
+        ganancia: float,
+        gamma: float,
+        frame_rate: Optional[float] = None,
     ) -> Tuple[bool, str]:
         self._params = {
             "exposicion": float(exposicion),

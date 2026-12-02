@@ -40,7 +40,11 @@ class BaseCamera(QThread):
         raise NotImplementedError
 
     def set_parameters(
-        self, exposicion: float, ganancia: float, gamma: float
+        self,
+        exposicion: float,
+        ganancia: float,
+        gamma: float,
+        frame_rate: Optional[float] = None,
     ) -> Tuple[bool, str]:
         raise NotImplementedError
 
