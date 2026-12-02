@@ -24,9 +24,23 @@ class PoseDetector:
         try:
             if self.use_cuda:
                 torch.backends.cudnn.benchmark = True
+                torch.set_float32_matmul_precision("high")
+            else:
+                # Aprovechar núcleos de rendimiento en CPU (ej. i7-12700KF) si no hay CUDA
+                cores = os.cpu_count() or 4
+                torch.set_num_threads(max(1, min(cores, 12)))
             from ultralytics import YOLO
             self.model = YOLO(self.model_path)
-            print(f"✅ [PoseDetector] Modelo cargado en dispositivo: {self.device} (FP16={self.use_half})")
+            if self.use_cuda:
+                gpu_name = torch.cuda.get_device_name(0)
+                # Warm-up inicial en GPU para evitar latencia en el primer disparo
+                dummy = np.zeros((640, 640, 3), dtype=np.uint8)
+                self.model.predict(
+                    dummy, imgsz=640, device=self.device, half=self.use_half, verbose=False
+                )
+                print(f"✅ [PoseDetector] Modelo cargado en GPU: {gpu_name} ({self.device}, FP16={self.use_half})")
+            else:
+                print(f"✅ [PoseDetector] Modelo cargado en dispositivo: {self.device} (FP16={self.use_half})")
         except Exception as e:
             print(f"❌ [PoseDetector] Error al cargar modelo: {e}")
             self.model = None

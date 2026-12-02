@@ -1,5 +1,5 @@
-# Repositorio de PyTorch con aceleración CUDA para tu GPU RTX 3060
---extra-index-url https://download.pytorch.org/whl/cu121
+# Repositorio de PyTorch con aceleración CUDA 12.8 (compatible con RTX 5060 Blackwell y RTX 30/40)
+--extra-index-url https://download.pytorch.org/whl/cu128
 
 # Deep Learning y Aceleración GPU
 torch

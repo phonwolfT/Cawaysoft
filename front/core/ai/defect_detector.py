@@ -29,6 +29,8 @@ class DefectDetector:
             print(f"⚠️ [DefectDetector] Modelo no encontrado en {self.model_path}")
             return
         try:
+            if self.use_cuda:
+                torch.backends.cudnn.benchmark = True
             from ultralytics import YOLO
             from sahi import AutoDetectionModel
 
@@ -39,7 +41,16 @@ class DefectDetector:
                 confidence_threshold=self.conf_threshold,
                 device=self.device,
             )
-            print(f"✅ [DefectDetector] Modelo cargado y cacheado en dispositivo: {self.device}")
+            if self.use_cuda:
+                # Warm-up inicial en GPU
+                dummy = np.zeros((640, 640, 3), dtype=np.uint8)
+                self.model.predict(
+                    dummy, imgsz=640, device=self.device, half=True, verbose=False
+                )
+                gpu_name = torch.cuda.get_device_name(0)
+                print(f"✅ [DefectDetector] Modelo cargado y cacheado en GPU: {gpu_name} ({self.device})")
+            else:
+                print(f"✅ [DefectDetector] Modelo cargado y cacheado en dispositivo: {self.device}")
         except Exception as e:
             print(f"❌ [DefectDetector] Error al cargar modelo de defectos: {e}")
             self.model = None
