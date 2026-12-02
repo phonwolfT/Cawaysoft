@@ -392,8 +392,11 @@ class MainWindow(QMainWindow):
     def _analyze_face(self, frame: np.ndarray, flipped: bool):
         t0 = time.perf_counter()
         kpts = self._pose_detector.predict(frame)
+        t_pose = time.perf_counter() - t0
         roi = self._pose_detector.last_roi()
+        t1 = time.perf_counter()
         df_h, df_c = self._defect_detector.predict_sahi(frame, roi=roi)
+        t_def = time.perf_counter() - t1
         n_h = len(df_h) if df_h is not None else 0
         n_c = len(df_c) if df_corridos_ok(df_c) else 0
         if kpts is not None and len(kpts) > 0:
@@ -407,7 +410,10 @@ class MainWindow(QMainWindow):
             metrics = self._empty_metrics(n_c, n_h)
         elapsed = time.perf_counter() - t0
         face_lbl = "Posterior" if flipped else "Frontal"
-        print(f"⚡ [AI] Cara {face_lbl} analizada en {elapsed:.2f} s ({self._pose_detector.device})")
+        print(
+            f"⚡ [AI] Cara {face_lbl} analizada en {elapsed:.2f} s "
+            f"(Pose: {t_pose:.2f}s, Defectos: {t_def:.2f}s, {self._pose_detector.device})"
+        )
         return kpts, df_h, df_c, metrics, n_h, n_c
 
     def run_inspection(self):

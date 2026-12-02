@@ -30,7 +30,8 @@ class DefectDetector:
             return
         try:
             if self.use_cuda:
-                torch.backends.cudnn.benchmark = True
+                # Evitar autotune lento de cuDNN ante parches de bordes variables en SAHI
+                torch.backends.cudnn.benchmark = False
             from ultralytics import YOLO
             from sahi import AutoDetectionModel
 
@@ -42,11 +43,12 @@ class DefectDetector:
                 device=self.device,
             )
             if self.use_cuda:
-                # Warm-up inicial en GPU
-                dummy = np.zeros((640, 640, 3), dtype=np.uint8)
+                # Warm-up en GPU con el mismo tamaño de slice SAHI (1280) y dtype usado por SAHI
+                dummy = np.zeros((1280, 1280, 3), dtype=np.uint8)
                 self.model.predict(
-                    dummy, imgsz=640, device=self.device, half=True, verbose=False
+                    dummy, imgsz=1280, device=self.device, half=False, verbose=False
                 )
+                torch.cuda.synchronize()
                 gpu_name = torch.cuda.get_device_name(0)
                 print(f"✅ [DefectDetector] Modelo cargado y cacheado en GPU: {gpu_name} ({self.device})")
             else:

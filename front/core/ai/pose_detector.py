@@ -23,7 +23,8 @@ class PoseDetector:
             return
         try:
             if self.use_cuda:
-                torch.backends.cudnn.benchmark = True
+                # Evitar autotune lento de cuDNN ante tamaños dinámicos de ROI en RTX 50-series
+                torch.backends.cudnn.benchmark = False
                 torch.set_float32_matmul_precision("high")
             else:
                 # Aprovechar núcleos de rendimiento en CPU (ej. i7-12700KF) si no hay CUDA
@@ -33,11 +34,13 @@ class PoseDetector:
             self.model = YOLO(self.model_path)
             if self.use_cuda:
                 gpu_name = torch.cuda.get_device_name(0)
-                # Warm-up inicial en GPU para evitar latencia en el primer disparo
+                # Warm-up con los mismos tamaños de Etapa A (640) y Etapa C (1024)
                 dummy = np.zeros((640, 640, 3), dtype=np.uint8)
-                self.model.predict(
-                    dummy, imgsz=640, device=self.device, half=self.use_half, verbose=False
-                )
+                for sz in (640, 1024):
+                    self.model.predict(
+                        dummy, imgsz=sz, device=self.device, half=self.use_half, verbose=False
+                    )
+                torch.cuda.synchronize()
                 print(f"✅ [PoseDetector] Modelo cargado en GPU: {gpu_name} ({self.device}, FP16={self.use_half})")
             else:
                 print(f"✅ [PoseDetector] Modelo cargado en dispositivo: {self.device} (FP16={self.use_half})")
