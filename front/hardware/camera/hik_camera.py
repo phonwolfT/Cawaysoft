@@ -1,106 +1,518 @@
-import sys
 import os
+import sys
 import time
-import numpy as np
+from ctypes import POINTER, byref, c_ubyte, cast, memset, sizeof, string_at
+from threading import Lock
+from typing import Dict, List, Optional, Tuple
+
 import cv2
-from ctypes import *
+import numpy as np
+
 from .base_camera import BaseCamera
 
-# Asegurar importación de MvImport
-sys.path.append(os.path.abspath("MvImport"))
+
+def _add_mvimport_paths() -> None:
+    """Agrega posibles rutas del SDK Hikrobot MVS (MvImport) a sys.path."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    front_dir = os.path.abspath(os.path.join(here, "..", ".."))
+    repo_root = os.path.abspath(os.path.join(front_dir, ".."))
+
+    candidates = [
+        os.path.abspath("MvImport"),
+        os.path.join(front_dir, "MvImport"),
+        os.path.join(repo_root, "MvImport"),
+        r"C:\Program Files (x86)\MVS\Development\Samples\Python\MvImport",
+        r"C:\Program Files\MVS\Development\Samples\Python\MvImport",
+    ]
+    runenv = os.environ.get("MVCAM_COMMON_RUNENV", "")
+    if runenv:
+        candidates.append(os.path.join(runenv, "..", "..", "Development", "Samples", "Python", "MvImport"))
+
+    for path in candidates:
+        norm = os.path.abspath(path)
+        if os.path.isdir(norm):
+            parent = os.path.dirname(norm)
+            for p in (norm, parent):
+                if p not in sys.path:
+                    sys.path.insert(0, p)
+
+
+_add_mvimport_paths()
+
+HIK_IMPORT_ERROR = ""
 try:
-    from MvImport.MvCameraControl_class import *
+    try:
+        from MvImport.MvCameraControl_class import *  # noqa: F401, F403
+    except ImportError:
+        from MvCameraControl_class import *  # noqa: F401, F403
     HIK_AVAILABLE = True
 except Exception as e:
     HIK_AVAILABLE = False
+    HIK_IMPORT_ERROR = str(e)
     print(f"⚠️ [HikCamera] MvImport no disponible: {e}")
 
+# Constantes de respaldo en caso de variantes del SDK MVS
+_PIXEL_MONO8 = 0x01080001
+_PIXEL_RGB8_PACKED = 0x02180014
+_PIXEL_BGR8_PACKED = 0x02180015
+
+
+def _decode_c_str(buf) -> str:
+    """Decodifica arreglos ctypes de bytes/c_ubyte terminados en nulo."""
+    try:
+        raw = bytes(buf)
+        return raw.split(b"\x00", 1)[0].decode("utf-8", errors="ignore").strip()
+    except Exception:
+        return ""
+
+
 class HikCamera(BaseCamera):
-    """Controlador para cámaras industriales Hikrobot GigE / USB."""
+    """Controlador para cámaras industriales Hikrobot GigE / USB mediante MVS SDK (MvImport)."""
 
     def __init__(self, device_index: int = 0):
         super().__init__()
         self.device_index = device_index
         self.cam_obj = None
         self.device_list = MV_CC_DEVICE_INFO_LIST() if HIK_AVAILABLE else None
+        self.device_names: List[str] = []
+        self.is_grabbing = False
+        self._grab_lock = Lock()
+        self._frame_lock = Lock()
+        self._latest_frame: Optional[np.ndarray] = None
+
+    @staticmethod
+    def is_sdk_available() -> bool:
+        return HIK_AVAILABLE
+
+    @staticmethod
+    def _format_device_name(idx: int, st_dev) -> str:
+        gige_flag = globals().get("MV_GIGE_DEVICE", 1)
+        usb_flag = globals().get("MV_USB_DEVICE", 4)
+        if st_dev.nTLayerType == gige_flag:
+            info = st_dev.SpecialInfo.stGigEInfo
+            model = _decode_c_str(info.chModelName) or "Hikrobot GigE"
+            user_name = _decode_c_str(info.chUserDefinedName)
+            ip_int = int(info.nCurrentIp)
+            ip_str = (
+                f"{(ip_int >> 24) & 0xFF}.{(ip_int >> 16) & 0xFF}."
+                f"{(ip_int >> 8) & 0xFF}.{ip_int & 0xFF}"
+            )
+            label = f"{model} ({user_name})" if user_name else model
+            return f"[{idx}] GigE · {label} - {ip_str}"
+        if st_dev.nTLayerType == usb_flag:
+            info = st_dev.SpecialInfo.stUsb3VInfo
+            model = _decode_c_str(info.chModelName) or "Hikrobot USB"
+            serial = _decode_c_str(info.chSerialNumber)
+            suffix = f" - SN:{serial}" if serial else ""
+            return f"[{idx}] USB · {model}{suffix}"
+        return f"[{idx}] Cámara Hikrobot"
+
+    def list_devices(self) -> List[str]:
+        """Enumera cámaras GigE/USB conectadas, almacena self.device_list y retorna sus nombres."""
+        self.device_names = []
+        if not HIK_AVAILABLE:
+            self.last_error = "SDK Hikrobot (MvImport) no disponible"
+            return []
+
+        dev_list = MV_CC_DEVICE_INFO_LIST()
+        tlayer = globals().get("MV_GIGE_DEVICE", 1) | globals().get("MV_USB_DEVICE", 4)
+        ret = MvCamera.MV_CC_EnumDevices(tlayer, dev_list)
+        if ret != 0:
+            self.last_error = f"Error enumerando cámaras (0x{ret & 0xFFFFFFFF:X})"
+            return []
+
+        self.device_list = dev_list
+        count = int(dev_list.nDeviceNum)
+        for i in range(count):
+            st_dev = cast(dev_list.pDeviceInfo[i], POINTER(MV_CC_DEVICE_INFO)).contents
+            self.device_names.append(self._format_device_name(i, st_dev))
+
+        self.last_error = "" if count > 0 else "Ninguna cámara Hikrobot encontrada"
+        return list(self.device_names)
 
     @staticmethod
     def enumerate_devices() -> int:
         if not HIK_AVAILABLE:
             return 0
         dev_list = MV_CC_DEVICE_INFO_LIST()
-        ret = MvCamera.MV_CC_EnumDevices(MV_GIGE_DEVICE | MV_USB_DEVICE, dev_list)
+        tlayer = globals().get("MV_GIGE_DEVICE", 1) | globals().get("MV_USB_DEVICE", 4)
+        ret = MvCamera.MV_CC_EnumDevices(tlayer, dev_list)
         if ret == 0:
             return int(dev_list.nDeviceNum)
         return 0
 
-    def open(self) -> bool:
+    def open(self, device_index: Optional[int] = None) -> bool:
         if not HIK_AVAILABLE:
-            self.status_changed.emit("Driver Hikrobot no disponible", False)
+            self.last_error = "SDK Hikrobot (MvImport) no disponible"
+            self.status_changed.emit(self.last_error, False)
             return False
 
-        num = self.enumerate_devices()
+        if self.is_connected:
+            self.close()
+
+        if device_index is not None:
+            self.device_index = int(device_index)
+
+        if self.device_list is None or int(self.device_list.nDeviceNum) == 0:
+            self.list_devices()
+
+        num = int(self.device_list.nDeviceNum) if self.device_list is not None else 0
         if num == 0:
-            self.status_changed.emit("Ninguna cámara Hikrobot encontrada", False)
+            self.last_error = "Ninguna cámara Hikrobot encontrada"
+            self.status_changed.emit(self.last_error, False)
             return False
+
+        if self.device_index < 0 or self.device_index >= num:
+            self.device_index = 0
 
         try:
             self.cam_obj = MvCamera()
-            st_dev = cast(self.device_list.pDeviceInfo[self.device_index], POINTER(MV_CC_DEVICE_INFO)).contents
+            st_dev = cast(
+                self.device_list.pDeviceInfo[self.device_index],
+                POINTER(MV_CC_DEVICE_INFO),
+            ).contents
+
             ret = self.cam_obj.MV_CC_CreateHandle(st_dev)
             if ret != 0:
-                self.status_changed.emit(f"Error creando handle: {ret}", False)
+                self.last_error = f"Error creando handle (0x{ret & 0xFFFFFFFF:X})"
+                self.status_changed.emit(self.last_error, False)
+                self.cam_obj = None
                 return False
 
-            ret = self.cam_obj.MV_CC_OpenDevice(MV_ACCESS_Exclusive, 0)
+            access_mode = globals().get("MV_ACCESS_Exclusive", 1)
+            ret = self.cam_obj.MV_CC_OpenDevice(access_mode, 0)
             if ret != 0:
-                self.status_changed.emit(f"Error abriendo cámara: {ret}", False)
+                self.cam_obj.MV_CC_DestroyHandle()
+                self.cam_obj = None
+                self.last_error = f"Error abriendo cámara (0x{ret & 0xFFFFFFFF:X})"
+                self.status_changed.emit(self.last_error, False)
                 return False
+
+            # Para cámaras GigE, configurar el tamaño óptimo de paquete para evitar pérdida de frames
+            if st_dev.nTLayerType == globals().get("MV_GIGE_DEVICE", 1):
+                try:
+                    pkt_size = self.cam_obj.MV_CC_GetOptimalPacketSize()
+                    if int(pkt_size) > 0:
+                        self.cam_obj.MV_CC_SetIntValue("GevSCPSPacketSize", int(pkt_size))
+                except Exception:
+                    pass
 
             self.is_connected = True
-            self.status_changed.emit("Cámara Hikrobot Conectada", True)
+            self.last_error = ""
+            # Aplicar modo de captura actual e iniciar grabbing
+            self.set_capture_mode(self.capture_mode)
+            name = (
+                self.device_names[self.device_index]
+                if self.device_index < len(self.device_names)
+                else f"Cámara #{self.device_index}"
+            )
+            self.status_changed.emit(f"Conectada ({name})", True)
             return True
         except Exception as e:
-            self.status_changed.emit(f"Fallo conexión: {e}", False)
+            self.last_error = f"Fallo conexión: {e}"
+            self.status_changed.emit(self.last_error, False)
+            self._safe_cleanup_handle()
             return False
 
-    def close(self):
-        self.stop_stream()
-        if self.cam_obj and self.is_connected:
+    def _safe_cleanup_handle(self) -> None:
+        if self.cam_obj is not None:
+            try:
+                if self.is_grabbing:
+                    self.cam_obj.MV_CC_StopGrabbing()
+            except Exception:
+                pass
             try:
                 self.cam_obj.MV_CC_CloseDevice()
+            except Exception:
+                pass
+            try:
                 self.cam_obj.MV_CC_DestroyHandle()
             except Exception:
                 pass
+        self.cam_obj = None
+        self.is_grabbing = False
         self.is_connected = False
-        self.status_changed.emit("Cámara Desconectada", False)
 
-    def start_stream(self):
+    def close(self) -> None:
+        self.stop_stream()
+        with self._grab_lock:
+            self._safe_cleanup_handle()
+        with self._frame_lock:
+            self._latest_frame = None
+        self.status_changed.emit("Desconectada", False)
+
+    def _ensure_grabbing(self) -> bool:
+        if not self.is_connected or self.cam_obj is None:
+            return False
+        if not self.is_grabbing:
+            ret = self.cam_obj.MV_CC_StartGrabbing()
+            if ret != 0:
+                self.last_error = f"Error iniciando adquisición (0x{ret & 0xFFFFFFFF:X})"
+                return False
+            self.is_grabbing = True
+        return True
+
+    def start_stream(self) -> None:
         if self.is_connected and not self.is_streaming:
-            self.cam_obj.MV_CC_StartGrabbing()
+            with self._grab_lock:
+                if not self._ensure_grabbing():
+                    return
             self.is_streaming = True
             self.is_running = True
             self.start()
 
-    def stop_stream(self):
-        if self.is_connected and self.is_streaming:
+    def stop_stream(self) -> None:
+        if self.is_streaming or self.is_running:
             self.is_streaming = False
             self.is_running = False
-            self.wait(500)
-            if self.cam_obj:
-                try:
+            self.wait(1500)
+
+    def set_capture_mode(self, mode: str) -> Tuple[bool, str]:
+        """Configura modo 'Continua' (TriggerMode=Off) o 'Por disparo' (TriggerMode=On, Software)."""
+        self.capture_mode = mode
+        if not self.is_connected or self.cam_obj is None:
+            return True, f"Modo pendiente: {mode}"
+
+        # Detener hilo de streaming continuo antes de cambiar parámetros de disparo
+        self.stop_stream()
+
+        trig_off = globals().get("MV_TRIGGER_MODE_OFF", 0)
+        trig_on = globals().get("MV_TRIGGER_MODE_ON", 1)
+        trig_sw = globals().get("MV_TRIGGER_SOURCE_SOFTWARE", 7)
+
+        with self._grab_lock:
+            try:
+                if self.is_grabbing:
                     self.cam_obj.MV_CC_StopGrabbing()
-                except Exception:
-                    pass
+                    self.is_grabbing = False
+
+                if mode.lower().startswith("continua"):
+                    ret = self.cam_obj.MV_CC_SetEnumValue("TriggerMode", trig_off)
+                    if ret != 0:
+                        self.last_error = f"No se pudo activar modo continuo (0x{ret & 0xFFFFFFFF:X})"
+                        return False, self.last_error
+                    if not self._ensure_grabbing():
+                        return False, self.last_error
+                else:
+                    ret = self.cam_obj.MV_CC_SetEnumValue("TriggerMode", trig_on)
+                    if ret != 0:
+                        self.last_error = f"No se pudo activar modo disparo (0x{ret & 0xFFFFFFFF:X})"
+                        return False, self.last_error
+                    ret_src = self.cam_obj.MV_CC_SetEnumValue("TriggerSource", trig_sw)
+                    if ret_src != 0:
+                        self.last_error = f"No se pudo fijar disparo por software (0x{ret_src & 0xFFFFFFFF:X})"
+                        return False, self.last_error
+                    if not self._ensure_grabbing():
+                        return False, self.last_error
+            except Exception as e:
+                self.last_error = f"Error cambiando modo de captura: {e}"
+                return False, self.last_error
+
+        if mode.lower().startswith("continua"):
+            self.start_stream()
+
+        self.last_error = ""
+        return True, f"Captura configurada: {mode}"
+
+    def get_parameters(self) -> Tuple[bool, Dict[str, float], str]:
+        """Lee Exposición (µs), Ganancia (dB) y Gamma desde la cámara conectada."""
+        if not self.is_connected or self.cam_obj is None:
+            msg = "Cámara Hikrobot no conectada"
+            self.last_error = msg
+            return False, {}, msg
+
+        params: Dict[str, float] = {}
+        errors: List[str] = []
+
+        def _read_float(node_name: str, key: str, digits: int):
+            st_val = MVCC_FLOATVALUE()
+            memset(byref(st_val), 0, sizeof(MVCC_FLOATVALUE))
+            ret = self.cam_obj.MV_CC_GetFloatValue(node_name, st_val)
+            if ret == 0:
+                params[key] = round(float(st_val.fCurValue), digits)
+            else:
+                errors.append(f"{node_name} (0x{ret & 0xFFFFFFFF:X})")
+
+        with self._grab_lock:
+            _read_float("ExposureTime", "exposicion", 1)
+            _read_float("Gain", "ganancia", 2)
+            _read_float("Gamma", "gamma", 2)
+
+        if not params:
+            msg = "No se pudieron leer parámetros: " + ", ".join(errors)
+            self.last_error = msg
+            return False, {}, msg
+
+        if errors:
+            msg = f"Parámetros leídos (omitidos: {', '.join(errors)})"
+        else:
+            msg = "Parámetros leídos desde cámara"
+        self.last_error = ""
+        return True, params, msg
+
+    def set_parameters(
+        self, exposicion: float, ganancia: float, gamma: float
+    ) -> Tuple[bool, str]:
+        """Escribe Exposición (µs), Ganancia (dB) y Gamma en la cámara conectada."""
+        if not self.is_connected or self.cam_obj is None:
+            msg = "Cámara Hikrobot no conectada"
+            self.last_error = msg
+            return False, msg
+
+        errors: List[str] = []
+        with self._grab_lock:
+            # Desactivar modos automáticos antes de escribir valores manuales
+            try:
+                self.cam_obj.MV_CC_SetEnumValue("ExposureAuto", 0)
+            except Exception:
+                pass
+            ret_exp = self.cam_obj.MV_CC_SetFloatValue("ExposureTime", float(exposicion))
+            if ret_exp != 0:
+                errors.append(f"Exposición (0x{ret_exp & 0xFFFFFFFF:X})")
+
+            try:
+                self.cam_obj.MV_CC_SetEnumValue("GainAuto", 0)
+            except Exception:
+                pass
+            ret_gain = self.cam_obj.MV_CC_SetFloatValue("Gain", float(ganancia))
+            if ret_gain != 0:
+                errors.append(f"Ganancia (0x{ret_gain & 0xFFFFFFFF:X})")
+
+            try:
+                self.cam_obj.MV_CC_SetBoolValue("GammaEnable", True)
+            except Exception:
+                pass
+            ret_gamma = self.cam_obj.MV_CC_SetFloatValue("Gamma", float(gamma))
+            if ret_gamma != 0:
+                errors.append(f"Gamma (0x{ret_gamma & 0xFFFFFFFF:X})")
+
+        if errors:
+            msg = "Error aplicando: " + ", ".join(errors)
+            self.last_error = msg
+            return False, msg
+
+        self.last_error = ""
+        return True, "Parámetros aplicados en cámara"
+
+    def _convert_frame_to_bgr(self, st_frame) -> Optional[np.ndarray]:
+        """Convierte un MV_FRAME_OUT de Hikrobot a imagen OpenCV BGR (uint8)."""
+        info = st_frame.stFrameInfo
+        width = int(info.nWidth)
+        height = int(info.nHeight)
+        pixel_type = int(info.enPixelType)
+        frame_len = int(info.nFrameLen)
+
+        if width <= 0 or height <= 0 or not st_frame.pBufAddr:
+            return None
+
+        bgr_type = globals().get("PixelType_Gvsp_BGR8_Packed", _PIXEL_BGR8_PACKED)
+        rgb_type = globals().get("PixelType_Gvsp_RGB8_Packed", _PIXEL_RGB8_PACKED)
+        mono_type = globals().get("PixelType_Gvsp_Mono8", _PIXEL_MONO8)
+
+        # Rutas rápidas sin conversión SDK
+        if pixel_type == bgr_type and frame_len >= width * height * 3:
+            raw = string_at(st_frame.pBufAddr, width * height * 3)
+            return np.frombuffer(raw, dtype=np.uint8).reshape((height, width, 3)).copy()
+
+        if pixel_type == rgb_type and frame_len >= width * height * 3:
+            raw = string_at(st_frame.pBufAddr, width * height * 3)
+            rgb = np.frombuffer(raw, dtype=np.uint8).reshape((height, width, 3))
+            return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+
+        if pixel_type == mono_type and frame_len >= width * height:
+            raw = string_at(st_frame.pBufAddr, width * height)
+            gray = np.frombuffer(raw, dtype=np.uint8).reshape((height, width))
+            return cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+
+        # Conversión universal usando MVS SDK (Bayer, YUV, 10/12-bit, etc.)
+        if "MV_CC_PIXEL_CONVERT_PARAM" in globals():
+            dst_size = width * height * 3
+            dst_buf = (c_ubyte * dst_size)()
+            st_convert = MV_CC_PIXEL_CONVERT_PARAM()
+            memset(byref(st_convert), 0, sizeof(MV_CC_PIXEL_CONVERT_PARAM))
+            st_convert.nWidth = width
+            st_convert.nHeight = height
+            st_convert.pSrcData = st_frame.pBufAddr
+            st_convert.nSrcDataLen = frame_len
+            st_convert.enSrcPixelType = pixel_type
+            st_convert.enDstPixelType = bgr_type
+            st_convert.pDstBuffer = dst_buf
+            st_convert.nDstBufferSize = dst_size
+
+            ret = self.cam_obj.MV_CC_ConvertPixelType(st_convert)
+            if ret == 0:
+                return np.frombuffer(dst_buf, dtype=np.uint8).reshape((height, width, 3)).copy()
+
+        return None
+
+    def grab_frame(self, timeout_ms: int = 3000) -> Optional[np.ndarray]:
+        """Captura un fotograma BGR. En modo 'Por disparo' emite TriggerSoftware."""
+        if not self.is_connected or self.cam_obj is None:
+            self.last_error = "Cámara Hikrobot no conectada"
+            return None
+
+        # Si el hilo de captura continua está corriendo y ya tiene un frame, devolver copia inmediata
+        if self.capture_mode.lower().startswith("continua") and self.is_streaming:
+            deadline = time.monotonic() + (timeout_ms / 1000.0)
+            while time.monotonic() < deadline:
+                with self._frame_lock:
+                    if self._latest_frame is not None:
+                        return self._latest_frame.copy()
+                time.sleep(0.02)
+            self.last_error = "Tiempo de espera agotado recibiendo imagen en modo continuo"
+            return None
+
+        # Captura directa (modo 'Por disparo' o sin hilo continuo activo)
+        with self._grab_lock:
+            if not self._ensure_grabbing():
+                return None
+
+            if not self.capture_mode.lower().startswith("continua"):
+                ret_trig = self.cam_obj.MV_CC_SetCommandValue("TriggerSoftware")
+                if ret_trig != 0:
+                    self.last_error = f"Error enviando disparo software (0x{ret_trig & 0xFFFFFFFF:X})"
+                    return None
+
+            st_frame = MV_FRAME_OUT()
+            memset(byref(st_frame), 0, sizeof(MV_FRAME_OUT))
+            ret = self.cam_obj.MV_CC_GetImageBuffer(st_frame, int(timeout_ms))
+            if ret != 0:
+                self.last_error = f"No se recibió imagen de cámara (0x{ret & 0xFFFFFFFF:X})"
+                return None
+
+            try:
+                frame = self._convert_frame_to_bgr(st_frame)
+            finally:
+                self.cam_obj.MV_CC_FreeImageBuffer(st_frame)
+
+        if frame is None:
+            self.last_error = "No se pudo convertir el formato de píxel de la cámara"
+            return None
+
+        self.last_error = ""
+        with self._frame_lock:
+            self._latest_frame = frame
+        self.frame_received.emit(frame)
+        return frame.copy()
 
     def run(self):
         st_frame = MV_FRAME_OUT()
         while self.is_running:
-            ret = self.cam_obj.MV_CC_GetImageBuffer(st_frame, 1000)
-            if ret == 0:
-                p_data = st_frame.pBufAddr
-                info = st_frame.stFrameInfo
-                # Convertir a imagen OpenCV / NumPy según PixelType
-                # Se libera el buffer de inmediato
-                self.cam_obj.MV_CC_FreeImageBuffer(st_frame)
-            time.sleep(0.01)
+            frame = None
+            with self._grab_lock:
+                if not self.is_connected or self.cam_obj is None or not self.is_grabbing:
+                    break
+                memset(byref(st_frame), 0, sizeof(MV_FRAME_OUT))
+                ret = self.cam_obj.MV_CC_GetImageBuffer(st_frame, 500)
+                if ret == 0:
+                    try:
+                        frame = self._convert_frame_to_bgr(st_frame)
+                    finally:
+                        self.cam_obj.MV_CC_FreeImageBuffer(st_frame)
+
+            if frame is not None:
+                with self._frame_lock:
+                    self._latest_frame = frame
+                self.frame_received.emit(frame)
+            else:
+                time.sleep(0.01)

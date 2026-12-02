@@ -4,9 +4,9 @@ from threading import Lock, Thread
 import torch  # noqa: F401 - Debe importarse antes de PyQt6 en Windows (evita WinError 1114 en c10.dll)
 import cv2
 import numpy as np
-from PyQt6.QtWidgets import QMainWindow, QApplication
+from PyQt6.QtWidgets import QMainWindow, QApplication, QMessageBox
 from PyQt6.QtGui import QCursor, QDesktopServices, QIcon
-from PyQt6.QtCore import Qt, QUrl
+from PyQt6.QtCore import Qt, QUrl, QThread, pyqtSignal
 
 from ..core.vision.homography import HomographyManager
 from ..core.vision.measurements import MeasurementEngine
@@ -18,6 +18,7 @@ from ..core.reports.pdf_genrator import QualityReportGenerator
 from ..hardware.camera.mock_camera import MockCamera
 from ..hardware.camera.hik_camera import HikCamera
 from ..hardware.plc.mock_plc import MockPLC
+from ..hardware.plc.plc_client import PLCClient
 
 from back.db.connection import DatabaseConnection
 from back.db.repository import QualityRepository
@@ -40,6 +41,23 @@ def _pretty_status(status: str) -> str:
     """APROBADO -> Aprobada, RECHAZADO -> Rechazada (concuerda con 'Prenda ...')."""
     s = status.capitalize()
     return s[:-1] + "a" if s.endswith("o") else s
+
+
+class _PLCConnectWorker(QThread):
+    """Hilo auxiliar para conectar al PLC Siemens sin bloquear la interfaz gráfica."""
+
+    finished_result = pyqtSignal(bool, str)
+
+    def __init__(self, plc_client: PLCClient, ip: str, rack: int, slot: int, parent=None):
+        super().__init__(parent)
+        self._plc = plc_client
+        self._ip = ip
+        self._rack = rack
+        self._slot = slot
+
+    def run(self):
+        ok, msg = self._plc.connect(ip=self._ip, rack=self._rack, slot=self._slot)
+        self.finished_result.emit(ok, msg)
 
 
 class MainWindow(QMainWindow):
@@ -77,13 +95,12 @@ class MainWindow(QMainWindow):
         self.camera_mock = MockCamera()
         self.camera_hik = HikCamera()
         self.current_camera = self.camera_mock
-        self.plc = MockPLC()
+        self.plc_mock = MockPLC()
+        self.plc_real = PLCClient()
+        self.plc = self.plc_mock
+        self._plc_worker = None
 
-        # =====================================================================
-        # SIMULACIÓN (TEMPORAL): Rutas a las fotos de prueba en imagenes-prueva
-        # Cuando se conecte la cámara real, reemplazar _take_front / _take_back
-        # por la captura de self.current_camera.
-        # =====================================================================
+        # Rutas de imágenes de prueba para el modo Simulación
         test_dir = os.path.join(self.base_dir, "imagenes-prueva")
         if not os.path.exists(test_dir):
             test_dir = os.path.join(self.base_dir, "imagenes_prueba")
@@ -105,7 +122,20 @@ class MainWindow(QMainWindow):
         self.shell.reports.open_requested.connect(self._open_report)
         self.shell.reports.set_reports(self.report_gen.list_reports())
 
+        # Configuración de Cámara y PLC
         self.shell.settings.camera_source_changed.connect(self._on_camera_source_changed)
+        self.shell.settings.find_cameras_clicked.connect(self._on_find_cameras)
+        self.shell.settings.connect_camera_clicked.connect(self._on_connect_camera)
+        self.shell.settings.disconnect_camera_clicked.connect(self._on_disconnect_camera)
+        self.shell.settings.capture_mode_changed.connect(self._on_capture_mode_changed)
+        self.shell.settings.get_params_clicked.connect(self._on_get_camera_params)
+        self.shell.settings.set_params_clicked.connect(self._on_set_camera_params)
+        self.shell.settings.plc_connect_clicked.connect(self._on_plc_connect)
+        self.shell.settings.plc_disconnect_clicked.connect(self._on_plc_disconnect)
+
+        # Estado inicial en Configuración (modo simulación por defecto)
+        self.shell.settings.set_cameras(self.camera_mock.list_devices())
+        self.shell.settings.set_camera_status("Modo Simulación", ok=True)
 
         # 5. Precargar modelos de IA en un hilo en segundo plano para no demorar el primer disparo
         Thread(target=self._ensure_models, name="AIModelPreloader", daemon=True).start()
@@ -139,29 +169,220 @@ class MainWindow(QMainWindow):
             self._pose_detector = PoseDetector(pose_path)
             self._defect_detector = DefectDetector(defect_path)
 
-    # ---- SIMULACIÓN: tomar foto frontal / posterior desde imagenes-prueva ----
+    def _is_simulation(self) -> bool:
+        return self.current_camera is self.camera_mock
+
+    def _capture_from_real_camera(self, face_label: str):
+        if not self.camera_hik.is_connected:
+            QMessageBox.warning(
+                self,
+                "Cámara Hikrobot desconectada",
+                f"No se puede tomar la foto {face_label} porque la cámara Hikrobot no está conectada.\n\n"
+                "Ve a Configuración → Encontrar → Conectar.",
+            )
+            return None
+
+        self.setCursor(QCursor(Qt.CursorShape.WaitCursor))
+        QApplication.processEvents()
+        try:
+            frame = self.camera_hik.grab_frame(timeout_ms=3000)
+        finally:
+            self.unsetCursor()
+
+        if frame is None:
+            err = self.camera_hik.last_error or "No se recibió imagen de la cámara Hikrobot."
+            QMessageBox.warning(self, "Error de captura", f"Error tomando foto {face_label}:\n{err}")
+            return None
+        return frame
+
+    # ---- Captura de foto frontal / posterior (Simulación o Cámara Hikrobot) ----
     def _take_front(self):
-        if os.path.exists(self.img_frontal_path):
-            self.frame_frontal = cv2.imread(self.img_frontal_path)
-            if self.frame_frontal is not None:
-                self.shell.inspection.set_front_image(self.frame_frontal)
-                print(f"📷 [CawaySoft] Foto frontal cargada: {self.img_frontal_path}")
+        if self._is_simulation():
+            if os.path.exists(self.img_frontal_path):
+                self.frame_frontal = cv2.imread(self.img_frontal_path)
+                if self.frame_frontal is not None:
+                    self.shell.inspection.set_front_image(self.frame_frontal)
+                    print(f"📷 [CawaySoft] Foto frontal cargada (Simulación): {self.img_frontal_path}")
+            else:
+                QMessageBox.warning(
+                    self, "Imagen no encontrada", f"No existe la imagen de prueba:\n{self.img_frontal_path}"
+                )
+            return
+
+        frame = self._capture_from_real_camera("frontal")
+        if frame is not None:
+            self.frame_frontal = frame
+            self.shell.inspection.set_front_image(self.frame_frontal)
+            print(f"📷 [CawaySoft] Foto frontal capturada desde Hikrobot ({frame.shape[1]}x{frame.shape[0]})")
 
     def _take_back(self):
-        if os.path.exists(self.img_posterior_path):
-            self.frame_posterior = cv2.imread(self.img_posterior_path)
-            if self.frame_posterior is not None:
-                self.shell.inspection.set_back_image(self.frame_posterior)
-                print(f"📷 [CawaySoft] Foto posterior cargada: {self.img_posterior_path}")
+        if self._is_simulation():
+            if os.path.exists(self.img_posterior_path):
+                self.frame_posterior = cv2.imread(self.img_posterior_path)
+                if self.frame_posterior is not None:
+                    self.shell.inspection.set_back_image(self.frame_posterior)
+                    print(f"📷 [CawaySoft] Foto posterior cargada (Simulación): {self.img_posterior_path}")
+            else:
+                QMessageBox.warning(
+                    self, "Imagen no encontrada", f"No existe la imagen de prueba:\n{self.img_posterior_path}"
+                )
+            return
 
+        frame = self._capture_from_real_camera("posterior")
+        if frame is not None:
+            self.frame_posterior = frame
+            self.shell.inspection.set_back_image(self.frame_posterior)
+            print(f"📷 [CawaySoft] Foto posterior capturada desde Hikrobot ({frame.shape[1]}x{frame.shape[0]})")
+
+    # ---- Configuración de Cámara ----
     def _on_camera_source_changed(self, source_text: str):
-        if "Hikrobot" in source_text:
+        want_hik = "Hikrobot" in source_text
+        if want_hik == (self.current_camera is self.camera_hik):
+            return
+
+        if self.current_camera and self.current_camera.is_connected:
+            self.current_camera.close()
+
+        if want_hik:
             self.current_camera = self.camera_hik
-            ok = self.current_camera.open()
-            self.shell.settings.set_camera_status("Conectada (Hikrobot)" if ok else "Desconectada")
+            self.camera_hik.capture_mode = self.shell.settings.current_capture_mode()
+            self._on_find_cameras()
+            if not self.plc_real.is_connected:
+                self.plc = self.plc_real
+                self.shell.settings.set_plc_status("Desconectado", ok=None)
         else:
             self.current_camera = self.camera_mock
-            self.shell.settings.set_camera_status("Modo Simulación")
+            self.camera_mock.capture_mode = self.shell.settings.current_capture_mode()
+            self.shell.settings.set_cameras(self.camera_mock.list_devices())
+            self.shell.settings.set_camera_status("Modo Simulación", ok=True)
+            if not self.plc_real.is_connected:
+                self.plc = self.plc_mock
+                self.shell.settings.set_plc_status("Desconectado (Simulación activa)", ok=None)
+
+    def _on_find_cameras(self):
+        devices = self.current_camera.list_devices()
+        self.shell.settings.set_cameras(devices)
+        if devices:
+            if self.current_camera.is_connected:
+                self.shell.settings.set_camera_status(f"Conectada ({len(devices)} detectada(s))", ok=True)
+            elif self._is_simulation():
+                self.shell.settings.set_camera_status("Modo Simulación", ok=True)
+            else:
+                self.shell.settings.set_camera_status(
+                    f"{len(devices)} cámara(s) encontrada(s) · Lista para conectar", ok=None
+                )
+        else:
+            err = self.current_camera.last_error or "Ninguna cámara encontrada"
+            self.shell.settings.set_camera_status(err, ok=False)
+
+    def _on_connect_camera(self):
+        idx = self.shell.settings.selected_camera_index()
+        if idx < 0:
+            devices = self.current_camera.list_devices()
+            self.shell.settings.set_cameras(devices)
+            idx = self.shell.settings.selected_camera_index()
+            if idx < 0:
+                err = self.current_camera.last_error or "Ninguna cámara disponible para conectar"
+                self.shell.settings.set_camera_status(err, ok=False)
+                return
+
+        self.current_camera.capture_mode = self.shell.settings.current_capture_mode()
+        ok = self.current_camera.open(idx)
+        if ok:
+            cam_name = self.shell.settings.combo_cameras.currentText() or f"Cámara #{idx}"
+            self.shell.settings.set_camera_status(f"Conectada ({cam_name})", ok=True)
+            self._on_get_camera_params(update_status=False)
+        else:
+            err = self.current_camera.last_error or "No se pudo conectar la cámara"
+            self.shell.settings.set_camera_status(err, ok=False)
+
+    def _on_disconnect_camera(self):
+        self.current_camera.close()
+        self.shell.settings.set_camera_status("Desconectada", ok=None)
+
+    def _on_capture_mode_changed(self, mode: str):
+        ok, msg = self.current_camera.set_capture_mode(mode)
+        if self.current_camera.is_connected:
+            self.shell.settings.set_camera_status(msg, ok=ok)
+        elif self._is_simulation():
+            self.shell.settings.set_camera_status(f"Modo Simulación · {mode}", ok=True)
+        else:
+            self.shell.settings.set_camera_status(f"Desconectada · Modo seleccionado: {mode}", ok=None)
+
+    def _on_get_camera_params(self, update_status: bool = True):
+        ok, params, msg = self.current_camera.get_parameters()
+        if ok:
+            self.shell.settings.set_camera_params(
+                exposicion=params.get("exposicion"),
+                ganancia=params.get("ganancia"),
+                gamma=params.get("gamma"),
+            )
+            if update_status:
+                self.shell.settings.set_camera_status(msg, ok=True)
+        elif update_status:
+            self.shell.settings.set_camera_status(msg, ok=False)
+
+    def _on_set_camera_params(self):
+        raw = self.shell.settings.camera_params()
+        try:
+            exp = float(raw["exposicion"].replace(",", "."))
+            gain = float(raw["ganancia"].replace(",", "."))
+            gamma = float(raw["gamma"].replace(",", "."))
+        except ValueError:
+            self.shell.settings.set_camera_status(
+                "Valores inválidos: Exposición, Ganancia y Gamma deben ser numéricos", ok=False
+            )
+            return
+
+        if exp <= 0 or gain < 0 or gamma <= 0:
+            self.shell.settings.set_camera_status(
+                "Valores fuera de rango (Exposición > 0, Ganancia ≥ 0, Gamma > 0)", ok=False
+            )
+            return
+
+        ok, msg = self.current_camera.set_parameters(exp, gain, gamma)
+        self.shell.settings.set_camera_status(msg, ok=ok)
+
+    # ---- Configuración de PLC ----
+    def _on_plc_connect(self):
+        if self._plc_worker is not None and self._plc_worker.isRunning():
+            return
+
+        cfg = self.shell.settings.plc_settings()
+        ip = cfg["ip"]
+        if not ip:
+            self.shell.settings.set_plc_status("Ingresa una dirección IP válida", ok=False)
+            return
+        try:
+            rack = int(cfg["rack"])
+            slot = int(cfg["slot"])
+        except ValueError:
+            self.shell.settings.set_plc_status("Rack y Slot deben ser números enteros", ok=False)
+            return
+
+        self.shell.settings.set_plc_busy(True)
+        self.shell.settings.set_plc_status(f"Conectando a {ip} (R{rack}/S{slot})...", ok=None)
+
+        self._plc_worker = _PLCConnectWorker(self.plc_real, ip, rack, slot, parent=self)
+        self._plc_worker.finished_result.connect(self._on_plc_connect_done)
+        self._plc_worker.start()
+
+    def _on_plc_connect_done(self, ok: bool, msg: str):
+        self.shell.settings.set_plc_busy(False)
+        if ok:
+            self.plc = self.plc_real
+            self.shell.settings.set_plc_status(msg, ok=True)
+        else:
+            self.shell.settings.set_plc_status(msg, ok=False)
+
+    def _on_plc_disconnect(self):
+        self.plc_real.disconnect()
+        if self._is_simulation():
+            self.plc = self.plc_mock
+            self.shell.settings.set_plc_status("Desconectado (Simulación activa)", ok=None)
+        else:
+            self.plc = self.plc_real
+            self.shell.settings.set_plc_status("Desconectado", ok=None)
 
     @staticmethod
     def _open_report(path: str):
@@ -318,8 +539,16 @@ class MainWindow(QMainWindow):
         self.shell.reports.set_reports([pdf_info])
 
         # 5. Guardar también en historial CSV legado y enviar al PLC
+        metrics_combined["img_dir1"] = media_paths["frontal_orig"]
+        metrics_combined["img_dir2"] = media_paths["posterior_orig"]
         self.data_manager.save_record(metrics_combined)
-        self.plc.send_result(eval_result["estado"] == "APROBADO")
+        approved = eval_result["estado"] == "APROBADO"
+        if self.plc_real.is_connected:
+            self.plc_real.send_result(approved)
+        elif self._is_simulation():
+            self.plc_mock.send_result(approved)
+        else:
+            print("⚠️ [PLC] PLC real no conectado; resultado no enviado al PLC.")
         print(f"✅ [CawaySoft] Inspección guardada en SQLite ({garment_record.codigo}): {eval_result['estado']}")
 
     @staticmethod
@@ -330,10 +559,16 @@ class MainWindow(QMainWindow):
         return d
 
     def closeEvent(self, event):
-        if self.current_camera:
-            self.current_camera.close()
-        if self.plc:
-            self.plc.disconnect()
+        if self._plc_worker is not None and self._plc_worker.isRunning():
+            self._plc_worker.wait(1500)
+        if self.camera_hik and self.camera_hik.is_connected:
+            self.camera_hik.close()
+        if self.camera_mock and self.camera_mock.is_connected:
+            self.camera_mock.close()
+        if self.plc_real:
+            self.plc_real.disconnect()
+        if self.plc_mock:
+            self.plc_mock.disconnect()
         if hasattr(self, "qr_server") and self.qr_server:
             self.qr_server.stop()
         if hasattr(self, "db_conn") and self.db_conn:

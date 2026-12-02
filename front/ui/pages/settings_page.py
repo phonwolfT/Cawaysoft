@@ -1,4 +1,4 @@
-from typing import Iterable
+from typing import Iterable, Optional
 
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QComboBox
@@ -24,7 +24,7 @@ def _row(label: str, widget: QWidget) -> QHBoxLayout:
     row = QHBoxLayout()
     row.setSpacing(12)
     lbl = QLabel(label)
-    lbl.setFixedWidth(84)
+    lbl.setFixedWidth(104)
     lbl.setStyleSheet("font-size: 12px; color: #111827; background: transparent;")
     row.addWidget(lbl)
     row.addWidget(widget, 1)
@@ -37,6 +37,16 @@ def _buttons(*buttons: ActionButton) -> QHBoxLayout:
     for b in buttons:
         row.addWidget(b, 1)
     return row
+
+
+def _status_html(text: str, ok: Optional[bool] = None) -> str:
+    if ok is True:
+        color = "#15803D"
+    elif ok is False:
+        color = "#DC2626"
+    else:
+        color = "#111827"
+    return f"Estado: <b style='color:{color};'>{text}</b>"
 
 
 class SettingsPage(QWidget):
@@ -69,7 +79,8 @@ class SettingsPage(QWidget):
         root.addWidget(PageHeader("Configuración", "Conexión de cámaras y PLC."))
 
         content = QWidget()
-        content.setMaximumWidth(560)
+        content.setMinimumWidth(520)
+        content.setMaximumWidth(620)
         c = QVBoxLayout(content)
         c.setContentsMargins(0, 0, 0, 0)
         c.setSpacing(14)
@@ -89,9 +100,10 @@ class SettingsPage(QWidget):
         cam.body.addLayout(_buttons(self.btn_find, self.btn_connect, self.btn_disconnect))
 
         self.lbl_status = QLabel()
+        self.lbl_status.setWordWrap(True)
         self.lbl_status.setStyleSheet("font-size: 11px; color: #111827; background: transparent;")
         cam.body.addWidget(self.lbl_status)
-        self.set_camera_status("Desconectada")
+        self.set_camera_status("Modo Simulación")
 
         self.capture_mode = OptionSelector(self.CAPTURE_MODES, selected=self.CAPTURE_MODES[1])
         self.capture_mode.changed.connect(self.capture_mode_changed.emit)
@@ -103,10 +115,9 @@ class SettingsPage(QWidget):
         cam.body.addLayout(_row("Exposición (µs)", self.edit_exposure))
         cam.body.addLayout(_row("Ganancia (dB)", self.edit_gain))
         cam.body.addLayout(_row("Gamma", self.edit_gamma))
-        cam.body.addLayout(_buttons(
-            ActionButton("Obtener parámetros", on_click=self.get_params_clicked.emit, variant="secondary"),
-            ActionButton("Ajustar parámetros", on_click=self.set_params_clicked.emit, variant="secondary"),
-        ))
+        self.btn_get_params = ActionButton("Obtener parámetros", on_click=self.get_params_clicked.emit, variant="secondary")
+        self.btn_set_params = ActionButton("Ajustar parámetros", on_click=self.set_params_clicked.emit, variant="secondary")
+        cam.body.addLayout(_buttons(self.btn_get_params, self.btn_set_params))
         c.addWidget(cam)
 
         # ---- PLC ----
@@ -117,16 +128,27 @@ class SettingsPage(QWidget):
         plc.body.addLayout(_row("IP", self.edit_ip))
         plc.body.addLayout(_row("Rack", self.edit_rack))
         plc.body.addLayout(_row("Slot", self.edit_slot))
-        plc.body.addLayout(_buttons(
-            ActionButton("Conectar PLC", on_click=self.plc_connect_clicked.emit, variant="secondary"),
-            ActionButton("Desconectar PLC", on_click=self.plc_disconnect_clicked.emit, variant="secondary"),
-        ))
+        self.btn_plc_connect = ActionButton("Conectar PLC", on_click=self.plc_connect_clicked.emit, variant="secondary")
+        self.btn_plc_disconnect = ActionButton("Desconectar PLC", on_click=self.plc_disconnect_clicked.emit, variant="secondary")
+        plc.body.addLayout(_buttons(self.btn_plc_connect, self.btn_plc_disconnect))
+
+        self.lbl_plc_status = QLabel()
+        self.lbl_plc_status.setWordWrap(True)
+        self.lbl_plc_status.setStyleSheet("font-size: 11px; color: #111827; background: transparent;")
+        plc.body.addWidget(self.lbl_plc_status)
+        self.set_plc_status("Desconectado (Simulación activa)")
         c.addWidget(plc)
 
         root.addWidget(content, 0, Qt.AlignmentFlag.AlignLeft)
         root.addStretch()
 
     # ---- API pública -------------------------------------------------
+    def current_source(self) -> str:
+        return self.source.value() or self.SOURCES[0]
+
+    def current_capture_mode(self) -> str:
+        return self.capture_mode.value() or self.CAPTURE_MODES[1]
+
     def set_cameras(self, names: Iterable[str]) -> None:
         self.combo_cameras.clear()
         self.combo_cameras.addItems(list(names))
@@ -134,12 +156,23 @@ class SettingsPage(QWidget):
     def selected_camera_index(self) -> int:
         return self.combo_cameras.currentIndex()
 
-    def set_camera_status(self, text: str) -> None:
-        self.lbl_status.setText(f"Estado: <b>{text}</b>")
+    def set_camera_status(self, text: str, ok: Optional[bool] = None) -> None:
+        self.lbl_status.setText(_status_html(text, ok=ok))
+
+    def set_plc_status(self, text: str, ok: Optional[bool] = None) -> None:
+        self.lbl_plc_status.setText(_status_html(text, ok=ok))
+
+    def set_plc_busy(self, busy: bool) -> None:
+        self.btn_plc_connect.setEnabled(not busy)
+        self.btn_plc_disconnect.setEnabled(not busy)
+        self.btn_plc_connect.setText("Conectando..." if busy else "Conectar PLC")
 
     def camera_params(self) -> dict:
-        return {"exposicion": self.edit_exposure.text(), "ganancia": self.edit_gain.text(),
-                "gamma": self.edit_gamma.text()}
+        return {
+            "exposicion": self.edit_exposure.text(),
+            "ganancia": self.edit_gain.text(),
+            "gamma": self.edit_gamma.text(),
+        }
 
     def set_camera_params(self, exposicion=None, ganancia=None, gamma=None) -> None:
         if exposicion is not None:
@@ -150,4 +183,8 @@ class SettingsPage(QWidget):
             self.edit_gamma.setText(str(gamma))
 
     def plc_settings(self) -> dict:
-        return {"ip": self.edit_ip.text(), "rack": self.edit_rack.text(), "slot": self.edit_slot.text()}
+        return {
+            "ip": self.edit_ip.text().strip(),
+            "rack": self.edit_rack.text().strip(),
+            "slot": self.edit_slot.text().strip(),
+        }
