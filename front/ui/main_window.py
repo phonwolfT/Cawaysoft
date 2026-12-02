@@ -539,8 +539,8 @@ class MainWindow(QMainWindow):
         self.shell.reports.set_reports([pdf_info])
 
         # 5. Guardar también en historial CSV legado y enviar al PLC
-        metrics_combined["img_dir1"] = media_paths["frontal_orig"]
-        metrics_combined["img_dir2"] = media_paths["posterior_orig"]
+        metrics_combined["img_dir1"] = media_paths.get("img_frontal_orig", self.img_frontal_path)
+        metrics_combined["img_dir2"] = media_paths.get("img_posterior_orig", self.img_posterior_path)
         self.data_manager.save_record(metrics_combined)
         approved = eval_result["estado"] == "APROBADO"
         if self.plc_real.is_connected:
