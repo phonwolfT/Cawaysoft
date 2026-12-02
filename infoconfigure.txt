@@ -1,0 +1,18 @@
+Cómo funciona ahora en modo Local
+Creé local_server.py (LocalReportServer), que se inicia automáticamente junto con la aplicación en main_window.py en el puerto 8765.
+En generator.py, el sistema detecta automáticamente la IP de tu red local (por ejemplo 192.168.0.51) y genera el QR de cada prenda con este link real:
+text
+http://192.168.0.51:8765/reporte/prenda/IS-L01-P0001
+Lo acabo de probar contra tu prenda P-0001 (IS-L01-P0001): al entrar a ese link desde tu navegador (o escaneando el QR desde un celular conectado al mismo Wi-Fi), el servidor busca la prenda en SQLite y devuelve directamente su PDF (HTTP 200 application/pdf, 3.2 MB).
+Vuelve a pulsar el botón «Reporte PDF y QRs del lote» para que el PDF consolidado regenere el QR con tu IP local.
+2. ¿En qué parte lo cambias cuando tengas tu dominio propio?
+
+Solo tienes que cambiar una línea en el archivo .env (o si prefieres directo en el código, en generator.py):
+
+En front/.env (Recomendado, sin tocar código): Actualmente dice:
+ini
+PUBLIC_REPORT_BASE_URL="AUTO_LOCAL"
+Cuando tengas tu dominio propio, cámbialo por tu dominio:
+ini
+PUBLIC_REPORT_BASE_URL="https://tudominio.com/reporte"
+O en back/qr/generator.py (línea 34, función get_report_base_url): Si quieres fijarlo en código Python, allí mismo está documentado dónde se arma la URL base.
