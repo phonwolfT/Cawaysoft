@@ -40,6 +40,10 @@ CREATE TABLE IF NOT EXISTS garments (
     img_frontal_measures    TEXT    NOT NULL DEFAULT '',
     img_posterior_measures  TEXT    NOT NULL DEFAULT '',
     pdf_path                TEXT    NOT NULL DEFAULT '',
+    qr_serial               TEXT    NOT NULL DEFAULT '',
+    qr_url                  TEXT    NOT NULL DEFAULT '',
+    qr_path                 TEXT    NOT NULL DEFAULT '',
+    qr_image                BLOB,
     patrones_json           TEXT    NOT NULL DEFAULT '[]',
     colores_json            TEXT    NOT NULL DEFAULT '[]'
 );
@@ -120,6 +124,16 @@ class DatabaseConnection:
     def initialize_schema(self) -> None:
         with self.session() as conn:
             conn.executescript(SCHEMA_SQL)
+            cols = {row["name"] for row in conn.execute("PRAGMA table_info(garments);").fetchall()}
+            migrations = [
+                ("qr_serial", "TEXT NOT NULL DEFAULT ''"),
+                ("qr_url", "TEXT NOT NULL DEFAULT ''"),
+                ("qr_path", "TEXT NOT NULL DEFAULT ''"),
+                ("qr_image", "BLOB"),
+            ]
+            for col_name, col_def in migrations:
+                if col_name not in cols:
+                    conn.execute(f"ALTER TABLE garments ADD COLUMN {col_name} {col_def};")
 
     def close(self) -> None:
         if self._persistent_conn is not None:

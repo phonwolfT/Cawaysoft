@@ -8,6 +8,7 @@ from back.db.connection import DatabaseConnection
 from back.db.repository import QualityRepository
 from back.db.seed import seed_if_empty
 from back.db.storage import MediaStorage
+from back.qr.generator import QRService
 
 
 class TestQualityRepository(unittest.TestCase):
@@ -80,6 +81,12 @@ class TestQualityRepository(unittest.TestCase):
             )
             self.assertTrue(Path(paths["img_frontal_defects"]).exists())
 
+            qr_service = QRService(tmpdir)
+            qr_png, qr_url, qr_serial = qr_service.ensure_garment_qr(
+                "Textiles Andinos S.A.", "Lote 06", "P-0099", paths["pdf_target"]
+            )
+            qr_bytes = Path(qr_png).read_bytes()
+
             rec = self.repo.record_inspection(
                 company_name="Textiles Andinos S.A.",
                 lot_code="Lote 06",
@@ -91,6 +98,10 @@ class TestQualityRepository(unittest.TestCase):
                 estado="APROBADO",
                 media_paths=paths,
                 pdf_path=paths["pdf_target"],
+                qr_serial=qr_serial,
+                qr_url=qr_url,
+                qr_path=qr_png,
+                qr_image=qr_bytes,
                 detalles_medidas={
                     "Contorno de Pecho": {"valor": 52.1, "referencia": 52.0, "tolerancia": 1.0, "diferencia": 0.1, "aprobado": True}
                 },
@@ -98,6 +109,11 @@ class TestQualityRepository(unittest.TestCase):
             self.assertEqual(rec.estado, "Aprobada")
             self.assertEqual(len(rec.medidas), 1)
             self.assertEqual(rec.medidas[0].parametro, "Contorno de Pecho")
+            self.assertEqual(rec.qr_serial, qr_serial)
+            self.assertEqual(rec.qr_url, qr_url)
+            self.assertEqual(rec.qr_path, qr_png)
+            self.assertIsNotNone(rec.qr_image)
+            self.assertTrue(rec.qr_image.startswith(b"\x89PNG"))
 
             lot_summary = self.repo.get_lot_summary("Textiles Andinos S.A.", "Lote 06")
             self.assertEqual(lot_summary.prendas, 7)

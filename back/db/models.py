@@ -97,6 +97,10 @@ class GarmentRecord:
     img_frontal_measures: str = ""
     img_posterior_measures: str = ""
     pdf_path: str = ""
+    qr_serial: str = ""
+    qr_url: str = ""
+    qr_path: str = ""
+    qr_image: Optional[bytes] = None
     patrones: List[str] = field(default_factory=list)
     colores: List[Tuple[str, str]] = field(default_factory=list)
     medidas: List[MeasureRecord] = field(default_factory=list)
@@ -124,6 +128,10 @@ class GarmentRecord:
             "img_frontal_measures": self.img_frontal_measures,
             "img_posterior_measures": self.img_posterior_measures,
             "pdf_path": self.pdf_path,
+            "qr_serial": self.qr_serial,
+            "qr_url": self.qr_url,
+            "qr_path": self.qr_path,
+            "qr_image": self.qr_image,
             "patrones": list(self.patrones),
             "colores": list(self.colores),
         }

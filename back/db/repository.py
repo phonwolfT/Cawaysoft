@@ -403,6 +403,10 @@ class QualityRepository:
         fecha_display_override: Optional[str] = None,
         media_paths: Optional[Dict[str, str]] = None,
         pdf_path: str = "",
+        qr_serial: str = "",
+        qr_url: str = "",
+        qr_path: str = "",
+        qr_image: Optional[bytes] = None,
         patrones: Optional[Sequence[str]] = None,
         colores: Optional[Sequence[Tuple[str, str]]] = None,
         detalles_medidas: Optional[Dict[str, Dict[str, Any]]] = None,
@@ -431,8 +435,9 @@ class QualityRepository:
                     img_frontal_orig, img_posterior_orig,
                     img_frontal_defects, img_posterior_defects,
                     img_frontal_measures, img_posterior_measures,
-                    pdf_path, patrones_json, colores_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    pdf_path, qr_serial, qr_url, qr_path, qr_image,
+                    patrones_json, colores_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """,
                 (
                     code,
@@ -452,6 +457,10 @@ class QualityRepository:
                     mp.get("img_frontal_measures", ""),
                     mp.get("img_posterior_measures", ""),
                     final_pdf,
+                    qr_serial or "",
+                    qr_url or "",
+                    qr_path or "",
+                    qr_image,
                     pat_json,
                     col_json,
                 ),
@@ -498,6 +507,26 @@ class QualityRepository:
         assert detail is not None
         return detail
 
+    def save_garment_qr(
+        self,
+        codigo_prenda: str,
+        qr_serial: str,
+        qr_url: str,
+        qr_path: str,
+        qr_image: Optional[bytes],
+    ) -> bool:
+        """Actualiza en SQLite el código QR (serial, URL, ruta y bytes PNG) de una prenda existente."""
+        with self.db.session() as conn:
+            cur = conn.execute(
+                """
+                UPDATE garments
+                SET qr_serial = ?, qr_url = ?, qr_path = ?, qr_image = ?
+                WHERE codigo = ?;
+                """,
+                (qr_serial or "", qr_url or "", qr_path or "", qr_image, codigo_prenda.strip()),
+            )
+            return cur.rowcount > 0
+
     # =========================================================================
     # 4. HELPERS INTERNOS
     # =========================================================================
@@ -541,6 +570,9 @@ class QualityRepository:
                 for m in m_rows
             ]
 
+        raw_qr_img = r["qr_image"] if "qr_image" in r.keys() else None
+        qr_image_bytes = bytes(raw_qr_img) if raw_qr_img is not None else None
+
         return GarmentRecord(
             id=int(r["id"]),
             codigo=r["codigo"],
@@ -564,6 +596,10 @@ class QualityRepository:
             img_frontal_measures=r["img_frontal_measures"],
             img_posterior_measures=r["img_posterior_measures"],
             pdf_path=r["pdf_path"],
+            qr_serial=r["qr_serial"] if "qr_serial" in r.keys() else "",
+            qr_url=r["qr_url"] if "qr_url" in r.keys() else "",
+            qr_path=r["qr_path"] if "qr_path" in r.keys() else "",
+            qr_image=qr_image_bytes,
             patrones=patrones,
             colores=colores,
             medidas=medidas,

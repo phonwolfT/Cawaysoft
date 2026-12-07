@@ -1,5 +1,6 @@
 import os
 import time
+from pathlib import Path
 from threading import Lock, Thread
 import torch  # noqa: F401 - Debe importarse antes de PyQt6 en Windows (evita WinError 1114 en c10.dll)
 import cv2
@@ -23,7 +24,7 @@ from ..hardware.plc.plc_client import PLCClient
 from back.db.connection import DatabaseConnection
 from back.db.repository import QualityRepository
 from back.db.storage import MediaStorage
-from back.qr.generator import get_report_base_url
+from back.qr.generator import QRService, get_report_base_url
 from back.qr.local_server import LocalReportServer
 
 from .app_shell import AppShell
@@ -75,6 +76,7 @@ class MainWindow(QMainWindow):
         self.db_conn = DatabaseConnection()
         self.repository = QualityRepository(self.db_conn)
         self.media_storage = MediaStorage()
+        self.qr_service = QRService(self.media_storage.root_dir)
         self.qr_server = LocalReportServer(self.repository)
         self.qr_server.start()
         print(f"🌐 [QR Local Server] Activo en: {get_report_base_url()}/prenda/<SERIAL>")
@@ -508,7 +510,16 @@ class MainWindow(QMainWindow):
             output_path=media_paths["pdf_target"],
         )
 
-        # 2. Registrar la prenda, sus imágenes, PDF y medidas en SQLite (back/db/cawaysoft.db)
+        # 2. Generar imagen QR de la prenda y guardarla (archivo + BLOB en SQLite)
+        qr_png_path, qr_url, qr_serial = self.qr_service.ensure_garment_qr(
+            empresa=empresa,
+            lote=lote,
+            codigo_prenda=codigo_prenda,
+            pdf_path=pdf_info["path"],
+        )
+        qr_bytes = Path(qr_png_path).read_bytes() if qr_png_path and os.path.exists(qr_png_path) else None
+
+        # 3. Registrar la prenda, sus imágenes, PDF, QR y medidas en SQLite (back/db/cawaysoft.db)
         garment_record = self.repository.record_inspection(
             company_name=empresa,
             lot_code=lote,
@@ -522,6 +533,10 @@ class MainWindow(QMainWindow):
             color_estado=color,
             media_paths=media_paths,
             pdf_path=pdf_info["path"],
+            qr_serial=qr_serial,
+            qr_url=qr_url,
+            qr_path=qr_png_path,
+            qr_image=qr_bytes,
             detalles_medidas=eval_result["detalles"],
             metrics_frontal=mf,
             metrics_posterior=mp,
