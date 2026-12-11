@@ -17,10 +17,10 @@ class ActionButton(QPushButton):
         ActionButton {
             border: none;
             border-radius: 10px;
-            padding: 9px 18px;
+            padding: 11px 18px;
             font-size: 13px;
             font-weight: 700;
-            min-height: 18px;
+            min-height: 24px;
         }
         ActionButton[variant="primary"] {
             color: #FFFFFF;

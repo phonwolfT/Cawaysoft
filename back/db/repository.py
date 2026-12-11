@@ -4,10 +4,22 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .connection import DatabaseConnection
 from .models import CompanySummary, GarmentRecord, LotSummary, MeasureRecord, PageResult
+from .storage import resolve_media_path, to_relative_media_path
 
 _MESES_ES = ("ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic")
 
 VALID_ESTADOS = ("Aprobada", "Revisión", "Rechazada")
+
+# Columnas de garments sin el BLOB qr_image (evita cargar binarios en listados paginados)
+_GARMENT_LIST_COLS = """
+    g.id, g.codigo, g.lot_id, g.genero, g.talla, g.huecos, g.corridos,
+    g.estado, g.color_estado, g.fecha_iso, g.fecha_display,
+    g.img_frontal_orig, g.img_posterior_orig,
+    g.img_frontal_defects, g.img_posterior_defects,
+    g.img_frontal_measures, g.img_posterior_measures,
+    g.pdf_path, g.qr_serial, g.qr_url, g.qr_path,
+    g.patrones_json, g.colores_json
+"""
 
 
 def format_date_es(dt: Optional[datetime] = None) -> Tuple[str, str]:
@@ -348,7 +360,7 @@ class QualityRepository:
 
             data_sql = f"""
                 SELECT
-                    g.*,
+                    {_GARMENT_LIST_COLS},
                     l.codigo AS lote_codigo,
                     l.pedido AS lote_pedido,
                     c.id     AS company_id,
@@ -361,7 +373,10 @@ class QualityRepository:
                 LIMIT ? OFFSET ?;
             """
             rows = conn.execute(data_sql, [*params, safe_page_size, offset]).fetchall()
-            records = [self._row_to_garment(conn, r, include_measures=False) for r in rows]
+            records = [
+                self._row_to_garment(conn, r, include_measures=False, include_qr_image=False)
+                for r in rows
+            ]
 
         return PageResult(items=records, total=total, page=safe_page, page_size=safe_page_size)
 
@@ -450,16 +465,16 @@ class QualityRepository:
                     color_estado,
                     iso,
                     disp,
-                    mp.get("img_frontal_orig", ""),
-                    mp.get("img_posterior_orig", ""),
-                    mp.get("img_frontal_defects", ""),
-                    mp.get("img_posterior_defects", ""),
-                    mp.get("img_frontal_measures", ""),
-                    mp.get("img_posterior_measures", ""),
-                    final_pdf,
+                    to_relative_media_path(mp.get("img_frontal_orig", "")),
+                    to_relative_media_path(mp.get("img_posterior_orig", "")),
+                    to_relative_media_path(mp.get("img_frontal_defects", "")),
+                    to_relative_media_path(mp.get("img_posterior_defects", "")),
+                    to_relative_media_path(mp.get("img_frontal_measures", "")),
+                    to_relative_media_path(mp.get("img_posterior_measures", "")),
+                    to_relative_media_path(final_pdf),
                     qr_serial or "",
                     qr_url or "",
-                    qr_path or "",
+                    to_relative_media_path(qr_path or ""),
                     qr_image,
                     pat_json,
                     col_json,
@@ -523,7 +538,13 @@ class QualityRepository:
                 SET qr_serial = ?, qr_url = ?, qr_path = ?, qr_image = ?
                 WHERE codigo = ?;
                 """,
-                (qr_serial or "", qr_url or "", qr_path or "", qr_image, codigo_prenda.strip()),
+                (
+                    qr_serial or "",
+                    qr_url or "",
+                    to_relative_media_path(qr_path or ""),
+                    qr_image,
+                    codigo_prenda.strip(),
+                ),
             )
             return cur.rowcount > 0
 
@@ -534,7 +555,9 @@ class QualityRepository:
     def _escape_like(term: str) -> str:
         return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
-    def _row_to_garment(self, conn, r, include_measures: bool = False) -> GarmentRecord:
+    def _row_to_garment(
+        self, conn, r, include_measures: bool = False, include_qr_image: bool = True
+    ) -> GarmentRecord:
         try:
             patrones = list(json.loads(r["patrones_json"] or "[]"))
         except Exception:
@@ -570,7 +593,8 @@ class QualityRepository:
                 for m in m_rows
             ]
 
-        raw_qr_img = r["qr_image"] if "qr_image" in r.keys() else None
+        row_keys = r.keys()
+        raw_qr_img = r["qr_image"] if (include_qr_image and "qr_image" in row_keys) else None
         qr_image_bytes = bytes(raw_qr_img) if raw_qr_img is not None else None
 
         return GarmentRecord(
@@ -589,16 +613,16 @@ class QualityRepository:
             color_estado=r["color_estado"],
             fecha_iso=r["fecha_iso"],
             fecha_display=r["fecha_display"],
-            img_frontal_orig=r["img_frontal_orig"],
-            img_posterior_orig=r["img_posterior_orig"],
-            img_frontal_defects=r["img_frontal_defects"],
-            img_posterior_defects=r["img_posterior_defects"],
-            img_frontal_measures=r["img_frontal_measures"],
-            img_posterior_measures=r["img_posterior_measures"],
-            pdf_path=r["pdf_path"],
-            qr_serial=r["qr_serial"] if "qr_serial" in r.keys() else "",
-            qr_url=r["qr_url"] if "qr_url" in r.keys() else "",
-            qr_path=r["qr_path"] if "qr_path" in r.keys() else "",
+            img_frontal_orig=resolve_media_path(r["img_frontal_orig"]),
+            img_posterior_orig=resolve_media_path(r["img_posterior_orig"]),
+            img_frontal_defects=resolve_media_path(r["img_frontal_defects"]),
+            img_posterior_defects=resolve_media_path(r["img_posterior_defects"]),
+            img_frontal_measures=resolve_media_path(r["img_frontal_measures"]),
+            img_posterior_measures=resolve_media_path(r["img_posterior_measures"]),
+            pdf_path=resolve_media_path(r["pdf_path"]),
+            qr_serial=r["qr_serial"] if "qr_serial" in row_keys else "",
+            qr_url=r["qr_url"] if "qr_url" in row_keys else "",
+            qr_path=resolve_media_path(r["qr_path"]) if "qr_path" in row_keys else "",
             qr_image=qr_image_bytes,
             patrones=patrones,
             colores=colores,

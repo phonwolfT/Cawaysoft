@@ -42,14 +42,34 @@ class HomographyManager:
         self.M = cv2.getPerspectiveTransform(self.pts_foto, self.pts_reales)
 
     def points_to_cm(self, points: np.ndarray) -> np.ndarray:
-        """Transforma puntos (N, 2) de coordenadas de píxeles a centímetros reales."""
+        """Transforma puntos (N, 2) de coordenadas de píxeles a centímetros reales.
+        Los keypoints ausentes (0, 0) o no finitos se marcan como NaN para evitar medidas falsas.
+        """
         if points is None or len(points) == 0:
             return np.zeros((0, 2), dtype="float32")
-        reshaped = points.reshape(-1, 1, 2).astype("float32")
-        transformed = cv2.perspectiveTransform(reshaped, self.M).squeeze()
-        if transformed.ndim == 1:
-            transformed = transformed.reshape(1, 2)
+        pts = np.asarray(points, dtype="float32")
+        if pts.ndim == 1:
+            pts = pts.reshape(1, 2)
+        invalid_mask = ((pts[:, 0] == 0.0) & (pts[:, 1] == 0.0)) | (~np.isfinite(pts).all(axis=1))
+        safe_pts = np.where(invalid_mask[:, None], 0.0, pts).astype("float32")
+        reshaped = safe_pts.reshape(-1, 1, 2)
+        transformed = cv2.perspectiveTransform(reshaped, self.M).reshape(-1, 2)
+        if np.any(invalid_mask):
+            transformed = transformed.astype("float32", copy=True)
+            transformed[invalid_mask] = np.nan
         return transformed
+
+    def verify_arucos(self, image: np.ndarray, max_error_px: float = 15.0) -> Tuple[bool, Optional[float]]:
+        """Verifica si los 4 ArUco detectados coinciden con la calibración actual.
+        Retorna (ok, max_desviacion_px). Si no se ven los 4 marcadores, retorna (False, None).
+        """
+        corners, _ = self.detect_arucos(image)
+        ordered = self.order_aruco_corners(corners)
+        if ordered is None:
+            return False, None
+        diffs = np.linalg.norm(ordered - self.pts_foto, axis=1)
+        max_err = float(np.max(diffs))
+        return max_err <= max_error_px, round(max_err, 2)
 
     @staticmethod
     def detect_arucos(image: np.ndarray) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:

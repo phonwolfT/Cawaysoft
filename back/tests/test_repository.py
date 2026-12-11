@@ -115,6 +115,17 @@ class TestQualityRepository(unittest.TestCase):
             self.assertIsNotNone(rec.qr_image)
             self.assertTrue(rec.qr_image.startswith(b"\x89PNG"))
 
+            # Verificar que los listados paginados NO cargan el BLOB qr_image en memoria
+            page = self.repo.query_garments("Textiles Andinos S.A.", "Lote 06", search="P-0099")
+            self.assertEqual(page.total, 1)
+            self.assertIsNone(page.items[0].qr_image)
+            self.assertEqual(page.items[0].qr_serial, qr_serial)
+
+            # Y el detalle individual SÍ devuelve el BLOB PNG
+            detail = self.repo.get_garment_detail("P-0099")
+            self.assertIsNotNone(detail.qr_image)
+            self.assertTrue(detail.qr_image.startswith(b"\x89PNG"))
+
             lot_summary = self.repo.get_lot_summary("Textiles Andinos S.A.", "Lote 06")
             self.assertEqual(lot_summary.prendas, 7)
             self.assertEqual(lot_summary.aprobadas, 4)

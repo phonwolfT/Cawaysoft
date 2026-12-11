@@ -371,12 +371,23 @@ class QualityReportGenerator:
             fill_row = (idx % 2 == 1)
             pdf.set_fill_color(*GRIS_FILA) if fill_row else pdf.set_fill_color(255, 255, 255)
 
-            val_f = mf.get(param_name, info.get("valor", 0.0))
-            val_p = mp.get(param_name, info.get("valor", 0.0))
-            val_avg = info.get("valor", 0.0)
+            val_f = mf.get(param_name, info.get("valor")) if mf else info.get("valor")
+            val_p = mp.get(param_name, info.get("valor")) if mp else info.get("valor")
+            val_avg = info.get("valor")
 
+            def _fmt_pdf_cm(v):
+                return f"{float(v):.2f} cm" if v is not None else "N/D"
+
+            unmeasurable = bool(info.get("no_medible")) or val_avg is None
             has_ref = ("referencia" in info and info["referencia"] is not None)
-            if has_ref:
+            if unmeasurable:
+                ref_str = (
+                    f"{info['referencia']:.1f} +/- {info.get('tolerancia', 0.0):.1f} cm"
+                    if has_ref else "-"
+                )
+                passed = False
+                status_str = "No medible"
+            elif has_ref:
                 ref_str = f"{info['referencia']:.1f} +/- {info.get('tolerancia', 0.0):.1f} cm"
                 passed = bool(info.get("aprobado", True))
                 status_str = "Conforme" if passed else "Fuera de tol."
@@ -388,11 +399,11 @@ class QualityReportGenerator:
             pdf.set_text_color(*NEGRO)
             pdf.set_font("helvetica", "", 8)
             pdf.cell(col_widths[0], 5.0, f"  {_clean_text(param_name)}", border="B", align="L", fill=fill_row)
-            pdf.cell(col_widths[1], 5.0, f"{val_f:.2f} cm", border="B", align="C", fill=fill_row)
-            pdf.cell(col_widths[2], 5.0, f"{val_p:.2f} cm", border="B", align="C", fill=fill_row)
+            pdf.cell(col_widths[1], 5.0, _fmt_pdf_cm(val_f), border="B", align="C", fill=fill_row)
+            pdf.cell(col_widths[2], 5.0, _fmt_pdf_cm(val_p), border="B", align="C", fill=fill_row)
 
             pdf.set_font("helvetica", "B", 8)
-            pdf.cell(col_widths[3], 5.0, f"{val_avg:.2f} cm", border="B", align="C", fill=fill_row)
+            pdf.cell(col_widths[3], 5.0, _fmt_pdf_cm(val_avg), border="B", align="C", fill=fill_row)
             pdf.set_font("helvetica", "", 8)
             pdf.set_text_color(*GRIS_TEXTO)
             pdf.cell(col_widths[4], 5.0, ref_str, border="B", align="C", fill=fill_row)

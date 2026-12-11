@@ -45,6 +45,7 @@ class DataManager:
         ref = self.get_reference_values(gender, size)
         checks = {}
         has_dimension_failure = False
+        has_unmeasurable = False
 
         if ref is not None:
             # Lista de validaciones (clave_medida, clave_ref, clave_tol)
@@ -60,21 +61,36 @@ class DataManager:
             ]
 
             for key, ref_col, tol_col in comparisons:
-                val = metrics.get(key, 0.0)
-                ref_val = ref.get(ref_col, 0.0)
-                tol = ref.get(tol_col, 0.0)
+                val = metrics.get(key, None)
+                ref_val = float(ref.get(ref_col, 0.0))
+                tol = float(ref.get(tol_col, 0.0))
                 if tol <= 0:
                     tol = 0.5  # Margen mínimo de seguridad industrial si el CSV tenía 0
-                diff = abs(val - ref_val)
+
+                if val is None or not np.isfinite(val):
+                    has_unmeasurable = True
+                    checks[key] = {
+                        "valor": None,
+                        "referencia": ref_val,
+                        "tolerancia": tol,
+                        "diferencia": None,
+                        "aprobado": False,
+                        "no_medible": True,
+                    }
+                    continue
+
+                val_f = float(val)
+                diff = abs(val_f - ref_val)
                 passed = diff <= tol
                 if not passed:
                     has_dimension_failure = True
                 checks[key] = {
-                    "valor": val,
+                    "valor": val_f,
                     "referencia": ref_val,
                     "tolerancia": tol,
                     "diferencia": round(diff, 2),
-                    "aprobado": bool(passed)
+                    "aprobado": bool(passed),
+                    "no_medible": False,
                 }
 
         puntos_corridos = int(metrics.get("Conteo puntos corridos", 0) or 0)
@@ -83,20 +99,21 @@ class DataManager:
         # Estado global: Aprobado | Rechazado | Revisión
         if has_dimension_failure:
             status = "RECHAZADO"
-            status_color = "#E53935" # Rojo
-        elif puntos_corridos > 0 or huecos > 0:
+            status_color = "#E53935"  # Rojo
+        elif has_unmeasurable or puntos_corridos > 0 or huecos > 0:
             status = "REVISIÓN"
-            status_color = "#FFB300" # Ámbar
+            status_color = "#FFB300"  # Ámbar
         else:
             status = "APROBADO"
-            status_color = "#43A047" # Verde
+            status_color = "#43A047"  # Verde
 
         return {
             "estado": status,
             "color": status_color,
             "dimensiones_falladas": has_dimension_failure,
+            "dimensiones_no_medibles": has_unmeasurable,
             "conteo_defectos": puntos_corridos + huecos,
-            "detalles": checks
+            "detalles": checks,
         }
 
     def save_record(self, metrics: Dict[str, Any]) -> bool:

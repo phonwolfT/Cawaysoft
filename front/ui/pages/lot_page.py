@@ -1,7 +1,7 @@
 from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, QFrame,
-                             QLineEdit, QPushButton)
+                             QLineEdit, QPushButton, QMessageBox)
 from PyQt6.QtGui import QDesktopServices
-from PyQt6.QtCore import Qt, QUrl, pyqtSignal
+from PyQt6.QtCore import Qt, QUrl, QThread, pyqtSignal
 
 from back.qr.generator import QRService
 from back.qr.lot_report import LotReportGenerator
@@ -97,6 +97,24 @@ class _Row(QWidget):
         super().mousePressEvent(e)
 
 
+class _LotPdfWorker(QThread):
+    finished_ok = pyqtSignal(str)
+    failed = pyqtSignal(str)
+
+    def __init__(self, generator: LotReportGenerator, lot_sum, garments, parent=None):
+        super().__init__(parent)
+        self._gen = generator
+        self._lot_sum = lot_sum
+        self._garments = garments
+
+    def run(self):
+        try:
+            pdf_path = self._gen.generate_lot_pdf(self._lot_sum, self._garments)
+            self.finished_ok.emit(pdf_path)
+        except Exception as e:
+            self.failed.emit(str(e))
+
+
 class LotPage(QWidget):
     """Pantalla "Lote": resumen, filtros, tabla de prendas con botón [QR] individual
     y tarjeta inferior con estadísticas de aceptación/rechazo + QR del reporte general del lote.
@@ -112,6 +130,7 @@ class LotPage(QWidget):
         self._repo = repository
         self._qr_service = QRService()
         self._lot_report_gen = LotReportGenerator()
+        self._pdf_worker = None
         self._empresa = ""
         self._lote = ""
         self._all = []
@@ -298,12 +317,26 @@ class LotPage(QWidget):
     def _open_consolidated_lot_pdf(self) -> None:
         if not (self._empresa and self._lote and self._repo is not None):
             return
+        if self._pdf_worker is not None and self._pdf_worker.isRunning():
+            return
         lot_sum = self._repo.get_lot_summary(self._empresa, self._lote)
         if lot_sum is None:
             return
         all_garments = self._repo.query_garments(self._empresa, self._lote, page=0, page_size=5000).items
-        pdf_path = self._lot_report_gen.generate_lot_pdf(lot_sum, all_garments)
-        QDesktopServices.openUrl(QUrl.fromLocalFile(pdf_path))
+        self.qr_summary_card.setEnabled(False)
+        self._pdf_worker = _LotPdfWorker(self._lot_report_gen, lot_sum, all_garments, parent=self)
+        self._pdf_worker.finished_ok.connect(self._on_lot_pdf_ready)
+        self._pdf_worker.failed.connect(self._on_lot_pdf_error)
+        self._pdf_worker.start()
+
+    def _on_lot_pdf_ready(self, pdf_path: str) -> None:
+        self.qr_summary_card.setEnabled(True)
+        if pdf_path:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(pdf_path))
+
+    def _on_lot_pdf_error(self, msg: str) -> None:
+        self.qr_summary_card.setEnabled(True)
+        QMessageBox.warning(self, "Error generando PDF del lote", f"No se pudo generar el reporte:\n{msg}")
 
     # ---- tabla -------------------------------------------------------
     def _filtered(self):

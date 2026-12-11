@@ -37,7 +37,11 @@ class NewSessionDialog(QDialog):
             background-color: #EFEFEF; border: 1px solid #E5E7EB; border-radius: 10px;
             padding: 9px 12px; font-size: 13px; color: #111827;
         }
+        QLineEdit[readOnly="true"] {
+            background-color: #F3F4F6; color: #4B5563; border: 1px solid #E5E7EB;
+        }
         QComboBox:focus, QLineEdit:focus { border: 1px solid #F97316; }
+        QLineEdit[readOnly="true"]:focus { border: 1px solid #E5E7EB; }
     """
 
     def __init__(self, empresa: str = "", next_lote: str = "Lote 01",
@@ -267,26 +271,30 @@ class CompaniesPage(QWidget):
         self._changed()
 
     def _delete_company(self, nombre: str) -> None:
-        r = QMessageBox.question(self, "Eliminar empresa",
-                                 f"¿Eliminar «{nombre}»? Esta acción no se puede deshacer.",
-                                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                                 QMessageBox.StandardButton.No)
+        detail = ""
+        if self._repo is not None:
+            summary = self._repo.get_company_summary(nombre)
+            if summary is not None and (summary.lotes or summary.prendas):
+                detail = (
+                    f"\n\nSe eliminarán permanentemente {summary.lotes} lote(s), "
+                    f"{summary.prendas} prenda(s), sus imágenes y reportes PDF."
+                )
+        r = QMessageBox.question(
+            self,
+            "Eliminar empresa",
+            f"¿Eliminar «{nombre}»? Esta acción no se puede deshacer.{detail}",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
         if r != QMessageBox.StandardButton.Yes:
             return
         if self._repo is not None:
             self._repo.delete_company(nombre)
+            try:
+                from back.db.storage import MediaStorage
+                MediaStorage().delete_company_media(nombre)
+            except Exception:
+                pass
         else:
             self._data = [c for c in self._data if c[0] != nombre]
         self._changed()
-
-    def _open_session_dialog(self) -> None:
-        if not self._cards:
-            QMessageBox.information(self, "Sin empresas", "Primero crea una empresa.")
-            return
-        dlg = NewSessionDialog(list(self._cards), self._selected, self)
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            vals = dlg.values()
-            if self._repo is not None:
-                self._repo.ensure_lot(vals["empresa"], vals["lote"], vals["oc"])
-                self.refresh_from_db()
-            self.session_started.emit(vals)

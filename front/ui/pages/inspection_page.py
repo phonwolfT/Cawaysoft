@@ -1,4 +1,4 @@
-﻿from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout
+from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel
 from PyQt6.QtCore import Qt, pyqtSignal
 
 from ..components.page_header import PageHeader
@@ -7,30 +7,46 @@ from ..components.capture_card import CaptureCard
 from ..components.inspection_side_panel import InspectionSidePanel
 
 
+def _pill_style(bg: str, fg: str, border: str) -> str:
+    return (
+        f"background-color: {bg}; color: {fg}; border: 1px solid {border}; "
+        "border-radius: 10px; padding: 5px 12px; font-size: 12px; font-weight: 700;"
+    )
+
+
 class InspectionPage(QWidget):
-    """Pantalla "Inspección": contadores, fotos frontal/posterior y panel de disparo.
-
-        page.capture_front_clicked / capture_back_clicked / shoot_clicked
-        page.set_front_image(img)   page.set_back_image(img)
-        page.set_counts(total, aprobadas, revision, rechazadas)
-        page.panel  -> InspectionSidePanel (gender(), size(), set_result(), update_measurements(), ...)
-    """
-
-    _SUBTITLE = "Toma la foto frontal y posterior, elige género y talla, y dispara la inspección."
+    """Pantalla "Inspección": estado de hardware, contadores, fotos frontal/posterior lado a lado y panel de disparo."""
 
     _SUBTITLE = "Toma la foto frontal y posterior, elige género y talla, y dispara la inspección."
 
     capture_front_clicked = pyqtSignal()
     capture_back_clicked = pyqtSignal()
     shoot_clicked = pyqtSignal()
+    view_garment_requested = pyqtSignal(dict)
+    inspection_reset = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._last_garment = None
         root = QVBoxLayout(self)
-        root.setContentsMargins(24, 20, 24, 20)
-        root.setSpacing(14)
+        root.setContentsMargins(24, 18, 24, 18)
+        root.setSpacing(12)
+
+        top_bar = QHBoxLayout()
+        top_bar.setSpacing(12)
         self._header = PageHeader("Inspección", self._SUBTITLE)
-        root.addWidget(self._header)
+        top_bar.addWidget(self._header, 1)
+
+        hw_pills = QHBoxLayout()
+        hw_pills.setSpacing(8)
+        self._lbl_cam_badge = QLabel("⚠ MODO SIMULACIÓN · fotos de prueba")
+        self._lbl_cam_badge.setStyleSheet(_pill_style("#FEF3C7", "#92400E", "#F59E0B"))
+        self._lbl_plc_badge = QLabel("PLC: Simulación")
+        self._lbl_plc_badge.setStyleSheet(_pill_style("#F3F4F6", "#374151", "#D1D5DB"))
+        hw_pills.addWidget(self._lbl_cam_badge)
+        hw_pills.addWidget(self._lbl_plc_badge)
+        top_bar.addLayout(hw_pills, 0)
+        root.addLayout(top_bar)
 
         body = QHBoxLayout()
         body.setSpacing(16)
@@ -47,19 +63,32 @@ class InspectionPage(QWidget):
             stats.addWidget(c)
         center.addLayout(stats)
 
-        self.card_front = CaptureCard("Cara 1: vista frontal (delantera)", "4096 × 2160",
-                                      button_text="Tomar foto frontal",
-                                      on_click=self.capture_front_clicked.emit)
-        self.card_back = CaptureCard("Cara 2: vista posterior (trasera)", "4096 × 2160",
-                                     button_text="Tomar foto posterior",
-                                     on_click=self.capture_back_clicked.emit)
-        center.addWidget(self.card_front)
-        center.addWidget(self.card_back)
-        center.addStretch()
+        # Fotos frontal y posterior lado a lado para evitar scroll en pantallas industriales
+        photos_row = QHBoxLayout()
+        photos_row.setSpacing(12)
+        self.card_front = CaptureCard(
+            "Cara 1: vista frontal (delantera)",
+            "4096 × 2160",
+            button_text="Tomar foto frontal",
+            on_click=self.capture_front_clicked.emit,
+            min_height=340,
+        )
+        self.card_back = CaptureCard(
+            "Cara 2: vista posterior (trasera)",
+            "4096 × 2160",
+            button_text="Tomar foto posterior",
+            on_click=self.capture_back_clicked.emit,
+            min_height=340,
+        )
+        photos_row.addWidget(self.card_front, 1)
+        photos_row.addWidget(self.card_back, 1)
+        center.addLayout(photos_row, 1)
         body.addLayout(center, 1)
 
         self.panel = InspectionSidePanel()
         self.panel.shoot_clicked.connect(self.shoot_clicked.emit)
+        self.panel.view_detail_clicked.connect(self._on_view_detail_clicked)
+        self.panel.reset_clicked.connect(lambda: self.reset_inspection(clear_spec=False))
         side = QWidget()
         side.setFixedWidth(380)
         side_l = QVBoxLayout(side)
@@ -67,7 +96,7 @@ class InspectionPage(QWidget):
         side_l.addWidget(self.panel)
         body.addWidget(side, 0, Qt.AlignmentFlag.AlignTop)
 
-        root.addLayout(body)
+        root.addLayout(body, 1)
 
     def _sync_photos(self) -> None:
         self.panel.set_photos(self.card_front.has_image(), self.card_back.has_image())
@@ -91,10 +120,66 @@ class InspectionPage(QWidget):
         self.card_review.set_value(review)
         self.card_fail.set_value(fail)
 
-    def set_context(self, empresa: str, lote: str) -> None:
-        """Muestra de qué empresa y lote es la inspección en curso."""
-        self._header.set_title(f"Inspección · {lote}")
-        self._header.set_subtitle(f"{empresa} · {self._SUBTITLE}")
+    def set_hardware_status(
+        self,
+        is_simulation: bool,
+        camera_connected: bool,
+        camera_text: str,
+        plc_connected: bool,
+        plc_text: str,
+    ) -> None:
+        """Muestra de forma permanente si la máquina está en Simulación o con Hardware real."""
+        if is_simulation:
+            self._lbl_cam_badge.setText("⚠ MODO SIMULACIÓN · fotos de prueba")
+            self._lbl_cam_badge.setStyleSheet(_pill_style("#FEF3C7", "#92400E", "#F59E0B"))
+        elif camera_connected:
+            self._lbl_cam_badge.setText(f"● {camera_text}")
+            self._lbl_cam_badge.setStyleSheet(_pill_style("#DCFCE7", "#166534", "#22C55E"))
+        else:
+            self._lbl_cam_badge.setText(f"● {camera_text}")
+            self._lbl_cam_badge.setStyleSheet(_pill_style("#FEE2E2", "#991B1B", "#EF4444"))
+
+        if plc_connected:
+            self._lbl_plc_badge.setText(f"● {plc_text}")
+            self._lbl_plc_badge.setStyleSheet(_pill_style("#DCFCE7", "#166534", "#22C55E"))
+        elif is_simulation:
+            self._lbl_plc_badge.setText(plc_text)
+            self._lbl_plc_badge.setStyleSheet(_pill_style("#F3F4F6", "#374151", "#D1D5DB"))
+        else:
+            self._lbl_plc_badge.setText(f"● {plc_text}")
+            self._lbl_plc_badge.setStyleSheet(_pill_style("#FEE2E2", "#991B1B", "#EF4444"))
+
+    def set_busy(self, busy: bool, message: str = "") -> None:
+        if self.card_front.button is not None:
+            self.card_front.button.setEnabled(not busy)
+        if self.card_back.button is not None:
+            self.card_back.button.setEnabled(not busy)
+        self.panel.set_busy(busy, message)
+
+    def set_last_garment(self, garment: dict) -> None:
+        """Guarda la última prenda inspeccionada y habilita el acceso directo a su detalle."""
+        self._last_garment = garment
+        code = garment.get("id", "") if isinstance(garment, dict) else ""
+        self.panel.set_detail_garment(code or None)
+
+    def clear_last_garment(self) -> None:
+        self._last_garment = None
+        self.panel.set_detail_garment(None)
+
+    def reset_inspection(self, clear_spec: bool = False) -> None:
+        """Limpia fotos, resultado, tabla de medidas y acceso a detalle para una nueva prenda."""
+        self.clear_images()
+        self._last_garment = None
+        self.panel.reset_result()
+        if clear_spec:
+            self.panel.spec.clear()
+        self.inspection_reset.emit()
+
+    def _on_view_detail_clicked(self) -> None:
+        if self._last_garment:
+            garment = self._last_garment
+            self.reset_inspection(clear_spec=False)
+            self.view_garment_requested.emit(garment)
 
     def set_context(self, empresa: str, lote: str) -> None:
         """Muestra de qué empresa y lote es la inspección en curso."""

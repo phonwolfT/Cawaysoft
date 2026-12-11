@@ -46,7 +46,8 @@ class GarmentPage(QWidget):
 
         top = QHBoxLayout()
         top.setSpacing(12)
-        top.addWidget(ActionButton("← Volver al lote", on_click=self.back_requested.emit, variant="secondary"))
+        self._btn_back = ActionButton("← Volver al lote", on_click=self.back_requested.emit, variant="secondary")
+        top.addWidget(self._btn_back)
         titles = QVBoxLayout()
         titles.setSpacing(1)
         self._title = QLabel("Prenda")
@@ -73,6 +74,9 @@ class GarmentPage(QWidget):
 
     def set_repository(self, repo) -> None:
         self._repo = repo
+
+    def set_back_label(self, text: str) -> None:
+        self._btn_back.setText(text)
 
     def _on_tab(self, name: str) -> None:
         self.stack.setCurrentIndex(TABS.index(name))

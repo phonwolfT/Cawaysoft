@@ -12,9 +12,13 @@ class MeasurementEngine:
                           img_dir1: Optional[str] = None, img_dir2: Optional[str] = None,
                           conteo_corridos: int = 0, conteo_huecos: int = 0) -> Dict[str, Any]:
         """Calcula las medidas en cm a partir de los puntos transformados."""
-        def dist(idx1: int, idx2: int) -> float:
+        def dist(idx1: int, idx2: int) -> Optional[float]:
+            if kpts_cm is None or idx1 >= len(kpts_cm) or idx2 >= len(kpts_cm):
+                return None
             p1 = kpts_cm[idx1]
             p2 = kpts_cm[idx2]
+            if not (np.isfinite(p1).all() and np.isfinite(p2).all()):
+                return None
             d = float(np.linalg.norm(p1 - p2))
             if d > 40.0:
                 d = d * 0.95  # Ajuste empírico de distorsión óptica para distancias largas

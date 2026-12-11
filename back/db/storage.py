@@ -9,6 +9,41 @@ import numpy as np
 DEFAULT_MEDIA_ROOT = Path(__file__).resolve().parent / "media"
 
 
+def to_relative_media_path(path: Optional[Union[str, Path]], root_dir: Optional[Union[str, Path]] = None) -> str:
+    """Convierte una ruta dentro de back/db/media/ a ruta relativa portable con '/'.
+    Si la ruta está fuera de media (p. ej. carpeta externa o temporal), se conserva tal cual.
+    """
+    if not path:
+        return ""
+    raw = str(path).strip()
+    if not raw:
+        return ""
+    p = Path(raw)
+    if not p.is_absolute():
+        return raw.replace("\\", "/")
+    base = Path(root_dir).resolve() if root_dir else DEFAULT_MEDIA_ROOT.resolve()
+    try:
+        return p.resolve().relative_to(base).as_posix()
+    except ValueError:
+        return raw
+
+
+def resolve_media_path(path: Optional[Union[str, Path]], root_dir: Optional[Union[str, Path]] = None) -> str:
+    """Resuelve una ruta relativa a back/db/media/ hacia su ruta absoluta actual.
+    Mantiene compatibilidad total con rutas absolutas guardadas previamente.
+    """
+    if not path:
+        return ""
+    raw = str(path).strip()
+    if not raw:
+        return ""
+    p = Path(raw)
+    if p.is_absolute():
+        return raw
+    base = Path(root_dir).resolve() if root_dir else DEFAULT_MEDIA_ROOT.resolve()
+    return str((base / p).resolve())
+
+
 def _slugify(value: str) -> str:
     """Convierte un nombre de empresa/lote/prenda en nombre de carpeta seguro."""
     cleaned = re.sub(r"[^\w\s-]", "", value.strip(), flags=re.UNICODE)

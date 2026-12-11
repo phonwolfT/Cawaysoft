@@ -96,11 +96,15 @@ class AppShell(QWidget):
 
         self.lot.companies_requested.connect(lambda: self.show_page("companies"))
         self.lot.company_requested.connect(self.open_company)
-        self.lot.new_inspection_requested.connect(lambda: self.show_page("inspection"))
+        self.lot.new_inspection_requested.connect(self._start_new_inspection)
         self.lot.garment_selected.connect(self.open_garment)
 
-        self.garment.back_requested.connect(lambda: self.show_page("lot"))
+        self.inspection.view_garment_requested.connect(
+            lambda g: self.open_garment(g, return_to="inspection")
+        )
+        self.garment.back_requested.connect(lambda: self.show_page(self._garment_return_page))
 
+        self._garment_return_page = "lot"
         self._in_lote = False
         self.show_page("companies")
 
@@ -122,6 +126,8 @@ class AppShell(QWidget):
                 self.inspection.set_counts(
                     lot_sum.prendas, lot_sum.aprobadas, lot_sum.revision, lot_sum.rechazadas
                 )
+            else:
+                self.inspection.set_counts(0, 0, 0, 0)
 
     def show_page(self, key: str) -> None:
         if key == "companies":
@@ -141,6 +147,10 @@ class AppShell(QWidget):
         # Lote y Prenda cuelgan de "Empresa" en el menú
         self.sidebar.set_active("company" if key in ("lot", "garment") else key)
 
+    def _start_new_inspection(self) -> None:
+        self.inspection.reset_inspection(clear_spec=False)
+        self.show_page("inspection")
+
     def _on_session_started(self, datos: dict) -> None:
         empresa = datos.get("empresa") or self.current_empresa
         lote = datos.get("lote") or "Lote 01"
@@ -151,6 +161,7 @@ class AppShell(QWidget):
         self.company.set_company(empresa)
         self.lot.set_lote(empresa, lote)
         self.inspection.set_context(empresa, lote)
+        self.inspection.reset_inspection(clear_spec=True)
         self._in_lote = True
         self.refresh_all_views()
         self.show_page("inspection")
@@ -161,6 +172,8 @@ class AppShell(QWidget):
         self.show_page("company")
 
     def open_lote(self, empresa: str, lote: str) -> None:
+        if (empresa, lote) != (self.current_empresa, self.current_lote):
+            self.inspection.reset_inspection(clear_spec=True)
         self.current_empresa = empresa
         self.current_lote = lote
         self.inspection.set_context(empresa, lote)
@@ -173,8 +186,14 @@ class AppShell(QWidget):
                 self.inspection.set_counts(
                     lot_sum.prendas, lot_sum.aprobadas, lot_sum.revision, lot_sum.rechazadas
                 )
+            else:
+                self.inspection.set_counts(0, 0, 0, 0)
         self.show_page("lot")
 
-    def open_garment(self, garment: dict) -> None:
+    def open_garment(self, garment: dict, return_to: str = "lot") -> None:
+        self._garment_return_page = return_to
+        self.garment.set_back_label(
+            "← Volver a inspección" if return_to == "inspection" else "← Volver al lote"
+        )
         self.garment.set_garment(garment)
         self.show_page("garment")

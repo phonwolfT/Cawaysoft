@@ -26,6 +26,8 @@ class InspectionSidePanel(QWidget):
 
     shoot_clicked = pyqtSignal()
     selection_changed = pyqtSignal()
+    view_detail_clicked = pyqtSignal()
+    reset_clicked = pyqtSignal()
 
     _CARD_CSS = "QFrame#{n} {{ background-color: #FFFFFF; border: 1px solid #E5E7EB; border-radius: 14px; }}"
 
@@ -33,6 +35,9 @@ class InspectionSidePanel(QWidget):
         super().__init__(parent)
         self._frontal_ok = False
         self._posterior_ok = False
+        self._has_result = False
+        self._garment_code: Optional[str] = None
+        self._busy = False
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -59,14 +64,28 @@ class InspectionSidePanel(QWidget):
         self.spec.selection_changed.connect(self.selection_changed.emit)
         root.addWidget(self.spec)
 
-        # 3) Botón de disparo + aviso
+        # 3) Botón de disparo + aviso + acceso rápido al detalle de la prenda inspeccionada
         self.btn_shoot = ActionButton("Disparar inspección", on_click=self.shoot_clicked.emit)
         self.lbl_hint = QLabel()
         self.lbl_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_hint.setWordWrap(True)
-        self.lbl_hint.setStyleSheet("font-size: 11px; color: #4B5563; background: transparent;")
+        self.lbl_hint.setStyleSheet("font-size: 12px; color: #374151; background: transparent;")
+        self.btn_view_detail = ActionButton(
+            "Ver detalles",
+            on_click=self.view_detail_clicked.emit,
+            variant="primary",
+        )
+        self.btn_view_detail.setVisible(False)
+        self.btn_new_garment = ActionButton(
+            "Nueva prenda",
+            on_click=self.reset_clicked.emit,
+            variant="secondary",
+        )
+        self.btn_new_garment.setVisible(False)
         root.addWidget(self.btn_shoot)
         root.addWidget(self.lbl_hint)
+        root.addWidget(self.btn_view_detail)
+        root.addWidget(self.btn_new_garment)
 
         # 4) Resultados (tabla existente, con tema claro)
         results = QFrame()
@@ -104,10 +123,25 @@ class InspectionSidePanel(QWidget):
         self.ring.set_status(status, color)
         self.counter_holes.set_value(huecos)
         self.counter_stitches.set_value(corridos)
+        self._has_result = (status != "En espera")
+        self._sync_action_buttons()
 
     def reset_result(self) -> None:
+        self._has_result = False
+        self._garment_code = None
         self.set_result("En espera")
         self.update_measurements({})
+        self.set_detail_garment(None)
+        self._refresh()
+
+    def set_detail_garment(self, garment_code: Optional[str]) -> None:
+        """Muestra u oculta el botón para ir directamente al detalle de la prenda inspeccionada."""
+        self._garment_code = garment_code or None
+        self.btn_view_detail.setText("Ver detalles")
+        self.btn_view_detail.setToolTip(
+            f"Abrir detalle de prenda {garment_code}" if garment_code else ""
+        )
+        self._sync_action_buttons()
 
     def update_measurements(self, details: dict, metrics_frontal: dict = None, metrics_posterior: dict = None) -> None:
         self.table.update_measurements(details, metrics_frontal, metrics_posterior)
@@ -115,12 +149,42 @@ class InspectionSidePanel(QWidget):
         self.table.table.setVisible(has_rows)
         self.lbl_empty.setVisible(not has_rows)
 
+    def set_busy(self, busy: bool, message: str = "") -> None:
+        """Bloquea controles y muestra progreso mientras corre el análisis en segundo plano."""
+        self._busy = busy
+        self.spec.setEnabled(not busy)
+        self.btn_view_detail.setEnabled(not busy)
+        self.btn_new_garment.setEnabled(not busy)
+        if busy:
+            self.btn_shoot.setVisible(True)
+            self.btn_shoot.setEnabled(False)
+            self.btn_shoot.setText("Analizando...")
+            self.btn_view_detail.setVisible(False)
+            self.btn_new_garment.setVisible(False)
+            self.lbl_hint.setVisible(True)
+            self.lbl_hint.setText(message or "Analizando prenda...")
+        else:
+            self.btn_shoot.setText("Disparar inspección")
+            self._refresh()
+
     # ---- interno -----------------------------------------------------
+    def _sync_action_buttons(self) -> None:
+        if self._busy:
+            return
+        inspected = self._has_result or bool(self._garment_code)
+        self.btn_shoot.setVisible(not inspected)
+        self.lbl_hint.setVisible(not inspected)
+        self.btn_view_detail.setVisible(inspected and bool(self._garment_code))
+        self.btn_new_garment.setVisible(inspected)
+
     def _refresh(self) -> None:
+        if self._busy:
+            return
         ready = self.is_ready()
         self.btn_shoot.setEnabled(ready)
         if ready:
             self.lbl_hint.setText("Todo listo para inspeccionar.")
+            self._sync_action_buttons()
             return
 
         parts = []
@@ -140,3 +204,4 @@ class InspectionSidePanel(QWidget):
             parts.append("seleccionar " + " y ".join(missing_sel))
 
         self.lbl_hint.setText("Falta " + " y ".join(parts) + ".")
+        self._sync_action_buttons()

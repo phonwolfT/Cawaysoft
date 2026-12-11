@@ -33,13 +33,19 @@ class MeasurementsTable(QWidget):
         self.table.setShowGrid(False)
         self.table.setHorizontalHeaderLabels([h.capitalize() for h in self.HEADERS])
         self.table.setStyleSheet("""
-            QTableWidget { background: transparent; border: none; color: #111827; font-size: 11px; }
-            QTableWidget::item { padding: 4px; border-bottom: 1px solid #F0F0F0; }
+            QTableWidget { background: transparent; border: none; color: #111827; font-size: 12px; }
+            QTableWidget::item { padding: 5px; border-bottom: 1px solid #F0F0F0; }
             QHeaderView::section {
-                background: transparent; color: #111827; font-weight: 500;
+                background: transparent; color: #111827; font-weight: 600;
                 border: none; border-bottom: 1px solid #E5E7EB; padding: 6px;
             }
         """)
+
+    @staticmethod
+    def _fmt_cm(val) -> str:
+        if val is None:
+            return "N/D"
+        return f"{float(val):.2f} cm"
 
     def update_measurements(self, details: dict, metrics_frontal: dict = None, metrics_posterior: dict = None):
         """Llena la tabla con Frontal, Posterior, Promedio y Evaluación de Tolerancias."""
@@ -58,22 +64,23 @@ class MeasurementsTable(QWidget):
             self.table.setItem(row_idx, 0, item_name)
 
             # 1. Medida Frontal
-            val_f = metrics_frontal.get(name, 0.0) if metrics_frontal else data['valor']
-            item_f = QTableWidgetItem(f"{val_f:.2f} cm")
+            val_f = metrics_frontal.get(name, None) if metrics_frontal is not None else data.get("valor")
+            item_f = QTableWidgetItem(self._fmt_cm(val_f))
             item_f.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             self.table.setItem(row_idx, 1, item_f)
 
             # 2. Medida Posterior
-            val_p = metrics_posterior.get(name, 0.0) if metrics_posterior else data['valor']
-            item_p = QTableWidgetItem(f"{val_p:.2f} cm")
+            val_p = metrics_posterior.get(name, None) if metrics_posterior is not None else data.get("valor")
+            item_p = QTableWidgetItem(self._fmt_cm(val_p))
             item_p.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             self.table.setItem(row_idx, 2, item_p)
 
             # 3. Promedio Final (Destacado)
-            item_val = QTableWidgetItem(f"{data['valor']:.2f} cm")
+            val_avg = data.get("valor")
+            item_val = QTableWidgetItem(self._fmt_cm(val_avg))
             item_val.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             item_val.setFont(font_bold)
-            item_val.setForeground(QColor("#38BDF8"))
+            item_val.setForeground(QColor("#0284C7") if val_avg is not None else QColor("#9CA3AF"))
             self.table.setItem(row_idx, 3, item_val)
 
             # 4. Referencia ± Tol
@@ -86,13 +93,19 @@ class MeasurementsTable(QWidget):
             self.table.setItem(row_idx, 4, item_ref)
 
             # 5. Estado Semáforo
-            passed = data["aprobado"]
-            status_text = "✅ APROBADO" if passed else "❌ FUERA"
+            unmeasurable = bool(data.get("no_medible")) or val_avg is None
+            passed = bool(data.get("aprobado", True))
+            if unmeasurable:
+                status_text = "⚠ N/D"
+                color = QColor("#D97706")
+            elif passed:
+                status_text = "✅ APROBADO"
+                color = QColor("#10B981")
+            else:
+                status_text = "❌ FUERA"
+                color = QColor("#EF4444")
             item_status = QTableWidgetItem(status_text)
             item_status.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             item_status.setFont(font_bold)
-            if not passed:
-                item_status.setForeground(QColor("#EF4444"))
-            else:
-                item_status.setForeground(QColor("#10B981"))
+            item_status.setForeground(color)
             self.table.setItem(row_idx, 5, item_status)

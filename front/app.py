@@ -37,12 +37,17 @@ from PyQt6.QtWidgets import QApplication
 from PyQt6.QtGui import QFont
 
 try:
+    from front.core.logger import install_exception_hooks, setup_logging
     from front.ui.main_window import MainWindow
 except ImportError:
+    from core.logger import install_exception_hooks, setup_logging
     from ui.main_window import MainWindow
 
 
 def main():
+    logger = setup_logging(BASE_DIR)
+    install_exception_hooks(logger)
+
     app = QApplication(sys.argv)
 
     # Fuente estándar del sistema

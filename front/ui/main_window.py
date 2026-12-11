@@ -13,7 +13,9 @@ from ..core.vision.homography import HomographyManager
 from ..core.vision.measurements import MeasurementEngine
 from ..core.ai.pose_detector import PoseDetector
 from ..core.ai.defect_detector import DefectDetector
+from ..core.config_store import HardwareConfigStore
 from ..core.data_manager import DataManager
+from ..core.logger import get_logger
 from ..core.reports.pdf_genrator import QualityReportGenerator
 
 from ..hardware.camera.mock_camera import MockCamera
@@ -61,12 +63,201 @@ class _PLCConnectWorker(QThread):
         self.finished_result.emit(ok, msg)
 
 
+class _InspectionWorker(QThread):
+    """Ejecuta la inferencia IA, dibujo, guardado de imágenes, PDF y QR fuera del hilo de UI."""
+
+    progress = pyqtSignal(str)
+    finished_ok = pyqtSignal(dict)
+    failed = pyqtSignal(str)
+
+    def __init__(
+        self,
+        ensure_models_fn,
+        analyze_face_fn,
+        data_manager,
+        media_storage,
+        report_gen,
+        qr_service,
+        frame_frontal: np.ndarray,
+        frame_posterior: np.ndarray,
+        gender: str,
+        size: str,
+        empresa: str,
+        lote: str,
+        pedido: str,
+        codigo_prenda: str,
+        img_frontal_fallback: str,
+        img_posterior_fallback: str,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self._ensure_models_fn = ensure_models_fn
+        self._analyze_face_fn = analyze_face_fn
+        self._data_manager = data_manager
+        self._media_storage = media_storage
+        self._report_gen = report_gen
+        self._qr_service = qr_service
+        self._frame_frontal = frame_frontal.copy()
+        self._frame_posterior = frame_posterior.copy()
+        self._gender = gender
+        self._size = size
+        self._empresa = empresa
+        self._lote = lote
+        self._pedido = pedido
+        self._codigo_prenda = codigo_prenda
+        self._img_frontal_fallback = img_frontal_fallback
+        self._img_posterior_fallback = img_posterior_fallback
+
+    def run(self):
+        try:
+            self.progress.emit("Verificando modelos de IA...")
+            pose_det, defect_det = self._ensure_models_fn()
+            if pose_det is None or not pose_det.is_loaded() or defect_det is None or not defect_det.is_loaded():
+                self.failed.emit(
+                    "Los modelos de IA (best.pt / bestdefect.pt) no están disponibles.\n"
+                    "Verifica que existan en la carpeta front/models/."
+                )
+                return
+
+            self.progress.emit("Analizando cara frontal...")
+            kf, hf, cf, mf, nhf, ncf = self._analyze_face_fn(self._frame_frontal, flipped=False)
+            if kf is None or len(kf) == 0:
+                self.failed.emit(
+                    "No se detectó la prenda en la foto frontal.\n"
+                    "Acomoda la prenda y repite la captura frontal."
+                )
+                return
+
+            self.progress.emit("Analizando cara posterior...")
+            kp, hp, cp, mp, nhp, ncp = self._analyze_face_fn(self._frame_posterior, flipped=True)
+            if kp is None or len(kp) == 0:
+                self.failed.emit(
+                    "No se detectó la prenda en la foto posterior.\n"
+                    "Acomoda la prenda y repite la captura posterior."
+                )
+                return
+
+            total_huecos = nhf + nhp
+            total_corridos = ncf + ncp
+
+            metrics_combined = {
+                "img_dir1": self._img_frontal_fallback,
+                "img_dir2": self._img_posterior_fallback,
+                "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "Conteo puntos corridos": total_corridos,
+                "Conteo huecos": total_huecos,
+            }
+            for k in _MEASURE_KEYS:
+                vf = mf.get(k)
+                vp = mp.get(k)
+                if vf is not None and vp is not None:
+                    metrics_combined[k] = round((float(vf) + float(vp)) / 2.0, 2)
+                elif vf is not None:
+                    metrics_combined[k] = round(float(vf), 2)
+                elif vp is not None:
+                    metrics_combined[k] = round(float(vp), 2)
+                else:
+                    metrics_combined[k] = None
+
+            eval_result = self._data_manager.evaluate_inspection(metrics_combined, self._gender, self._size)
+            eval_f = self._data_manager.evaluate_inspection(mf, self._gender, self._size)
+            eval_p = self._data_manager.evaluate_inspection(mp, self._gender, self._size)
+
+            for extra_k in ("Ancho de Cintura", "Ancho de Pretina", "Largo de Cuerpo"):
+                if extra_k not in eval_f["detalles"] and extra_k in mf:
+                    vf = mf[extra_k]
+                    eval_f["detalles"][extra_k] = {"valor": vf, "aprobado": vf is not None, "no_medible": vf is None}
+                if extra_k not in eval_p["detalles"] and extra_k in mp:
+                    vp = mp[extra_k]
+                    eval_p["detalles"][extra_k] = {"valor": vp, "aprobado": vp is not None, "no_medible": vp is None}
+                if extra_k not in eval_result["detalles"] and extra_k in metrics_combined:
+                    vc = metrics_combined[extra_k]
+                    eval_result["detalles"][extra_k] = {"valor": vc, "aprobado": vc is not None, "no_medible": vc is None}
+
+            self.progress.emit("Generando imágenes, reporte PDF y QR...")
+            defects_front = MeasurementEngine.draw_defects(self._frame_frontal, hf, cf)
+            defects_back = MeasurementEngine.draw_defects(self._frame_posterior, hp, cp)
+            measures_front = MeasurementEngine.draw_measurements(self._frame_frontal, kf, eval_f["detalles"], False)
+            measures_back = MeasurementEngine.draw_measurements(self._frame_posterior, kp, eval_p["detalles"], True)
+
+            media_paths = self._media_storage.save_garment_bundle(
+                empresa=self._empresa,
+                lote=self._lote,
+                codigo_prenda=self._codigo_prenda,
+                frontal_orig=self._frame_frontal,
+                posterior_orig=self._frame_posterior,
+                frontal_defects=defects_front,
+                posterior_defects=defects_back,
+                frontal_measures=measures_front,
+                posterior_measures=measures_back,
+            )
+
+            report_data = {
+                "defects_front": defects_front,
+                "defects_back": defects_back,
+                "measures_front": measures_front,
+                "measures_back": measures_back,
+                "result": eval_result,
+                "metrics_front": mf,
+                "metrics_back": mp,
+                "huecos": total_huecos,
+                "corridos": total_corridos,
+            }
+            pdf_info = self._report_gen.generate(
+                data=report_data,
+                gender=self._gender,
+                size=self._size,
+                patterns=None,
+                colors=None,
+                output_path=media_paths["pdf_target"],
+            )
+
+            qr_png_path, qr_url, qr_serial = self._qr_service.ensure_garment_qr(
+                empresa=self._empresa,
+                lote=self._lote,
+                codigo_prenda=self._codigo_prenda,
+                pdf_path=pdf_info["path"],
+            )
+            qr_bytes = Path(qr_png_path).read_bytes() if qr_png_path and os.path.exists(qr_png_path) else None
+
+            self.finished_ok.emit({
+                "empresa": self._empresa,
+                "lote": self._lote,
+                "pedido": self._pedido,
+                "codigo_prenda": self._codigo_prenda,
+                "gender": self._gender,
+                "size": self._size,
+                "total_huecos": total_huecos,
+                "total_corridos": total_corridos,
+                "eval_result": eval_result,
+                "metrics_combined": metrics_combined,
+                "mf": mf,
+                "mp": mp,
+                "defects_front": defects_front,
+                "defects_back": defects_back,
+                "measures_front": measures_front,
+                "measures_back": measures_back,
+                "frame_frontal": self._frame_frontal,
+                "media_paths": media_paths,
+                "pdf_info": pdf_info,
+                "qr_png_path": qr_png_path,
+                "qr_url": qr_url,
+                "qr_serial": qr_serial,
+                "qr_bytes": qr_bytes,
+            })
+        except Exception as e:
+            get_logger("inspection_worker").exception("Error en hilo de inspección")
+            self.failed.emit(f"Error durante la inspección:\n{e}")
+
+
 class MainWindow(QMainWindow):
     """Ventana Principal Modular de CawaySoft conectada al backend SQLite (back/db)."""
 
     def __init__(self, base_dir: str):
         super().__init__()
         self.base_dir = base_dir
+        self._logger = get_logger("main_window")
+        self.config_store = HardwareConfigStore(os.path.join(self.base_dir, "output", "hardware_config.json"))
         self.setWindowTitle("Sistema robótico de control de calidad")
         self._apply_window_logo()
         self.resize(1360, 820)
@@ -101,6 +292,8 @@ class MainWindow(QMainWindow):
         self.plc_real = PLCClient()
         self.plc = self.plc_mock
         self._plc_worker = None
+        self._inspection_worker = None
+        self._inspecting = False
 
         # Rutas de imágenes de prueba para el modo Simulación
         test_dir = os.path.join(self.base_dir, "imagenes-prueva")
@@ -120,6 +313,7 @@ class MainWindow(QMainWindow):
         self.shell.inspection.capture_front_clicked.connect(self._take_front)
         self.shell.inspection.capture_back_clicked.connect(self._take_back)
         self.shell.inspection.shoot_clicked.connect(self.run_inspection)
+        self.shell.inspection.inspection_reset.connect(self._on_inspection_reset)
 
         self.shell.reports.open_requested.connect(self._open_report)
         self.shell.reports.set_reports(self.report_gen.list_reports())
@@ -135,9 +329,9 @@ class MainWindow(QMainWindow):
         self.shell.settings.plc_connect_clicked.connect(self._on_plc_connect)
         self.shell.settings.plc_disconnect_clicked.connect(self._on_plc_disconnect)
 
-        # Estado inicial en Configuración (modo simulación por defecto)
-        self.shell.settings.set_cameras(self.camera_mock.list_devices())
-        self.shell.settings.set_camera_status("Modo Simulación", ok=True)
+        # Restaurar configuración persistida de cámara y PLC
+        self._load_saved_hardware_config()
+        self._sync_hardware_badges()
 
         # 5. Precargar modelos de IA en un hilo en segundo plano para no demorar el primer disparo
         Thread(target=self._ensure_models, name="AIModelPreloader", daemon=True).start()
@@ -159,7 +353,7 @@ class MainWindow(QMainWindow):
     def _ensure_models(self):
         with self._models_lock:
             if self._pose_detector is not None and self._defect_detector is not None:
-                return
+                return self._pose_detector, self._defect_detector
             pose_path = os.path.join(self.base_dir, "models", "best.pt")
             if not os.path.exists(pose_path):
                 pose_path = os.path.join(self.base_dir, "..", "best.pt")
@@ -170,6 +364,76 @@ class MainWindow(QMainWindow):
 
             self._pose_detector = PoseDetector(pose_path)
             self._defect_detector = DefectDetector(defect_path)
+            return self._pose_detector, self._defect_detector
+
+    def _load_saved_hardware_config(self) -> None:
+        cfg = self.config_store.load()
+        s = self.shell.settings
+        s.set_camera_params(
+            exposicion=cfg["exposicion"],
+            ganancia=cfg["ganancia"],
+            gamma=cfg["gamma"],
+        )
+        s.edit_ip.setText(str(cfg["plc_ip"]))
+        s.edit_rack.setText(str(cfg["plc_rack"]))
+        s.edit_slot.setText(str(cfg["plc_slot"]))
+
+        mode = cfg["capture_mode"]
+        if mode in s.CAPTURE_MODES:
+            s.capture_mode.blockSignals(True)
+            s.capture_mode.set_value(mode)
+            s.capture_mode.blockSignals(False)
+        self.camera_mock.capture_mode = mode
+        self.camera_hik.capture_mode = mode
+        self.camera_hik.exposure_time = float(cfg["exposicion"])
+        self.camera_hik.gain = float(cfg["ganancia"])
+        self.camera_hik.gamma = float(cfg["gamma"])
+
+        src = cfg["camera_source"]
+        if src in s.SOURCES:
+            s.source.blockSignals(True)
+            s.source.set_value(src)
+            s.source.blockSignals(False)
+
+        if "Hikrobot" in src:
+            self.current_camera = self.camera_hik
+            self.plc = self.plc_real
+            self._on_find_cameras()
+            s.set_plc_status("Desconectado", ok=None)
+        else:
+            self.current_camera = self.camera_mock
+            self.plc = self.plc_mock
+            s.set_cameras(self.camera_mock.list_devices())
+            s.set_camera_status("Modo Simulación", ok=True)
+            s.set_plc_status("Desconectado (Simulación activa)", ok=None)
+
+    def _sync_hardware_badges(self) -> None:
+        is_sim = self._is_simulation()
+        if is_sim:
+            cam_ok = True
+            cam_txt = "Simulación"
+        elif self.camera_hik.is_connected:
+            cam_ok = True
+            cam_txt = "Cámara Hikrobot conectada"
+        else:
+            cam_ok = False
+            cam_txt = "Cámara Hikrobot desconectada"
+
+        if self.plc_real.is_connected:
+            plc_ok = True
+            plc_txt = f"PLC conectado ({self.plc_real.ip})"
+        elif is_sim:
+            plc_ok = False
+            plc_txt = "PLC: Simulación"
+        else:
+            plc_ok = False
+            plc_txt = "PLC desconectado"
+
+        self.shell.inspection.set_hardware_status(is_sim, cam_ok, cam_txt, plc_ok, plc_txt)
+
+    def _on_inspection_reset(self):
+        self.frame_frontal = None
+        self.frame_posterior = None
 
     def _is_simulation(self) -> bool:
         return self.current_camera is self.camera_mock
@@ -261,6 +525,9 @@ class MainWindow(QMainWindow):
                 self.plc = self.plc_mock
                 self.shell.settings.set_plc_status("Desconectado (Simulación activa)", ok=None)
 
+        self.config_store.save({"camera_source": source_text})
+        self._sync_hardware_badges()
+
     def _on_find_cameras(self):
         devices = self.current_camera.list_devices()
         self.shell.settings.set_cameras(devices)
@@ -297,13 +564,16 @@ class MainWindow(QMainWindow):
         else:
             err = self.current_camera.last_error or "No se pudo conectar la cámara"
             self.shell.settings.set_camera_status(err, ok=False)
+        self._sync_hardware_badges()
 
     def _on_disconnect_camera(self):
         self.current_camera.close()
         self.shell.settings.set_camera_status("Desconectada", ok=None)
+        self._sync_hardware_badges()
 
     def _on_capture_mode_changed(self, mode: str):
         ok, msg = self.current_camera.set_capture_mode(mode)
+        self.config_store.save({"capture_mode": mode})
         if self.current_camera.is_connected:
             self.shell.settings.set_camera_status(msg, ok=ok)
         elif self._is_simulation():
@@ -343,6 +613,7 @@ class MainWindow(QMainWindow):
             return
 
         ok, msg = self.current_camera.set_parameters(exp, gain, gamma)
+        self.config_store.save({"exposicion": exp, "ganancia": gain, "gamma": gamma})
         self.shell.settings.set_camera_status(msg, ok=ok)
 
     # ---- Configuración de PLC ----
@@ -362,6 +633,7 @@ class MainWindow(QMainWindow):
             self.shell.settings.set_plc_status("Rack y Slot deben ser números enteros", ok=False)
             return
 
+        self.config_store.save({"plc_ip": ip, "plc_rack": rack, "plc_slot": slot})
         self.shell.settings.set_plc_busy(True)
         self.shell.settings.set_plc_status(f"Conectando a {ip} (R{rack}/S{slot})...", ok=None)
 
@@ -376,6 +648,7 @@ class MainWindow(QMainWindow):
             self.shell.settings.set_plc_status(msg, ok=True)
         else:
             self.shell.settings.set_plc_status(msg, ok=False)
+        self._sync_hardware_badges()
 
     def _on_plc_disconnect(self):
         self.plc_real.disconnect()
@@ -385,6 +658,7 @@ class MainWindow(QMainWindow):
         else:
             self.plc = self.plc_real
             self.shell.settings.set_plc_status("Desconectado", ok=None)
+        self._sync_hardware_badges()
 
     @staticmethod
     def _open_report(path: str):
@@ -419,167 +693,154 @@ class MainWindow(QMainWindow):
         return kpts, df_h, df_c, metrics, n_h, n_c
 
     def run_inspection(self):
-        """Ejecuta el análisis completo (Frontal + Posterior), persiste imágenes/PDF/medidas en SQLite y actualiza vistas."""
-        if self.frame_frontal is None or self.frame_posterior is None:
+        """Lanza el análisis completo (Frontal + Posterior) en segundo plano sin congelar la interfaz."""
+        if self._inspecting or self.frame_frontal is None or self.frame_posterior is None:
             return
 
         panel = self.shell.inspection.panel
         gender = panel.gender() or "Masculino"
         size = panel.size() or "M"
-
-        self.setCursor(QCursor(Qt.CursorShape.WaitCursor))
-        QApplication.processEvents()
-        try:
-            self._ensure_models()
-            kf, hf, cf, mf, nhf, ncf = self._analyze_face(self.frame_frontal, flipped=False)
-            kp, hp, cp, mp, nhp, ncp = self._analyze_face(self.frame_posterior, flipped=True)
-        finally:
-            self.unsetCursor()
-
-        total_huecos = nhf + nhp
-        total_corridos = ncf + ncp
-
-        metrics_combined = {
-            "img_dir1": self.img_frontal_path,
-            "img_dir2": self.img_posterior_path,
-            "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "Conteo puntos corridos": total_corridos,
-            "Conteo huecos": total_huecos,
-        }
-        for k in _MEASURE_KEYS:
-            if k in mf and k in mp:
-                metrics_combined[k] = round((mf[k] + mp[k]) / 2, 2)
-
-        eval_result = self.data_manager.evaluate_inspection(metrics_combined, gender, size)
-        eval_f = self.data_manager.evaluate_inspection(mf, gender, size)
-        eval_p = self.data_manager.evaluate_inspection(mp, gender, size)
-
-        # Incluir las cotas adicionales (puntos 10-11, 12-13, 14-15) para que muestren su medida en cm
-        for extra_k in ("Ancho de Cintura", "Ancho de Pretina", "Largo de Cuerpo"):
-            if extra_k not in eval_f["detalles"] and extra_k in mf:
-                eval_f["detalles"][extra_k] = {"valor": mf[extra_k], "aprobado": True}
-            if extra_k not in eval_p["detalles"] and extra_k in mp:
-                eval_p["detalles"][extra_k] = {"valor": mp[extra_k], "aprobado": True}
-            if extra_k not in eval_result["detalles"] and extra_k in metrics_combined:
-                eval_result["detalles"][extra_k] = {"valor": metrics_combined[extra_k], "aprobado": True}
-
-        # Generar imágenes procesadas por separado (Defectos vs Medidas)
-        defects_front = MeasurementEngine.draw_defects(self.frame_frontal, hf, cf)
-        defects_back = MeasurementEngine.draw_defects(self.frame_posterior, hp, cp)
-        measures_front = MeasurementEngine.draw_measurements(self.frame_frontal, kf, eval_f["detalles"], False)
-        measures_back = MeasurementEngine.draw_measurements(self.frame_posterior, kp, eval_p["detalles"], True)
-
-        status_pretty = _pretty_status(eval_result["estado"])
-        color = eval_result["color"]
-
-        # 1. Guardar imágenes analizadas y PDF en disco (back/db/media/<empresa>/<lote>/<prenda>/)
         empresa = self.shell.current_empresa or "Textiles Andinos S.A."
         lote = self.shell.current_lote or "Lote 06"
         pedido = self.shell.current_oc or ""
         codigo_prenda = self.repository.next_garment_code()
 
-        media_paths = self.media_storage.save_garment_bundle(
-            empresa=empresa,
-            lote=lote,
-            codigo_prenda=codigo_prenda,
-            frontal_orig=self.frame_frontal,
-            posterior_orig=self.frame_posterior,
-            frontal_defects=defects_front,
-            posterior_defects=defects_back,
-            frontal_measures=measures_front,
-            posterior_measures=measures_back,
-        )
+        self._inspecting = True
+        self.shell.inspection.set_busy(True, "Preparando análisis...")
 
-        report_data = {
-            "defects_front": defects_front,
-            "defects_back": defects_back,
-            "measures_front": measures_front,
-            "measures_back": measures_back,
-            "result": eval_result,
-            "metrics_front": mf,
-            "metrics_back": mp,
-            "huecos": total_huecos,
-            "corridos": total_corridos,
-        }
-        pdf_info = self.report_gen.generate(
-            data=report_data,
+        self._inspection_worker = _InspectionWorker(
+            ensure_models_fn=self._ensure_models,
+            analyze_face_fn=self._analyze_face,
+            data_manager=self.data_manager,
+            media_storage=self.media_storage,
+            report_gen=self.report_gen,
+            qr_service=self.qr_service,
+            frame_frontal=self.frame_frontal,
+            frame_posterior=self.frame_posterior,
             gender=gender,
             size=size,
-            patterns=None,
-            colors=None,
-            output_path=media_paths["pdf_target"],
-        )
-
-        # 2. Generar imagen QR de la prenda y guardarla (archivo + BLOB en SQLite)
-        qr_png_path, qr_url, qr_serial = self.qr_service.ensure_garment_qr(
             empresa=empresa,
             lote=lote,
-            codigo_prenda=codigo_prenda,
-            pdf_path=pdf_info["path"],
-        )
-        qr_bytes = Path(qr_png_path).read_bytes() if qr_png_path and os.path.exists(qr_png_path) else None
-
-        # 3. Registrar la prenda, sus imágenes, PDF, QR y medidas en SQLite (back/db/cawaysoft.db)
-        garment_record = self.repository.record_inspection(
-            company_name=empresa,
-            lot_code=lote,
             pedido=pedido,
             codigo_prenda=codigo_prenda,
-            genero=gender,
-            talla=size,
-            huecos=total_huecos,
-            corridos=total_corridos,
-            estado=status_pretty,
-            color_estado=color,
-            media_paths=media_paths,
-            pdf_path=pdf_info["path"],
-            qr_serial=qr_serial,
-            qr_url=qr_url,
-            qr_path=qr_png_path,
-            qr_image=qr_bytes,
-            detalles_medidas=eval_result["detalles"],
-            metrics_frontal=mf,
-            metrics_posterior=mp,
+            img_frontal_fallback=self.img_frontal_path,
+            img_posterior_fallback=self.img_posterior_path,
+            parent=self,
         )
+        self._inspection_worker.progress.connect(
+            lambda msg: self.shell.inspection.set_busy(True, msg)
+        )
+        self._inspection_worker.finished_ok.connect(self._on_inspection_finished)
+        self._inspection_worker.failed.connect(self._on_inspection_failed)
+        self._inspection_worker.start()
 
-        # 3. Actualizar pantalla Inspección y contadores reales del lote desde SQLite
-        panel.set_result(status_pretty, color, huecos=total_huecos, corridos=total_corridos)
-        panel.update_measurements(eval_result["detalles"], mf, mp)
-        self.shell.refresh_all_views()
+    def _on_inspection_finished(self, payload: dict):
+        try:
+            eval_result = payload["eval_result"]
+            status_pretty = _pretty_status(eval_result["estado"])
+            color = eval_result["color"]
+            mf = payload["mf"]
+            mp = payload["mp"]
+            total_huecos = payload["total_huecos"]
+            total_corridos = payload["total_corridos"]
+            media_paths = payload["media_paths"]
+            pdf_info = payload["pdf_info"]
 
-        # 4. Actualizar pantallas Defectos, Medidas, Patrones y Reportes con la prenda recién creada
-        self.shell.defects.set_images(defects_front, defects_back)
-        self.shell.defects.set_summary(status_pretty, color, huecos=total_huecos, corridos=total_corridos)
+            # 1. Registrar la prenda, sus imágenes, PDF, QR y medidas en SQLite
+            garment_record = self.repository.record_inspection(
+                company_name=payload["empresa"],
+                lot_code=payload["lote"],
+                pedido=payload["pedido"],
+                codigo_prenda=payload["codigo_prenda"],
+                genero=payload["gender"],
+                talla=payload["size"],
+                huecos=total_huecos,
+                corridos=total_corridos,
+                estado=status_pretty,
+                color_estado=color,
+                media_paths=media_paths,
+                pdf_path=pdf_info["path"],
+                qr_serial=payload["qr_serial"],
+                qr_url=payload["qr_url"],
+                qr_path=payload["qr_png_path"],
+                qr_image=payload["qr_bytes"],
+                detalles_medidas=eval_result["detalles"],
+                metrics_frontal=mf,
+                metrics_posterior=mp,
+            )
 
-        self.shell.measures.set_images(measures_front, measures_back)
-        self.shell.measures.set_spec(f"Talla {size} - {gender.lower()}")
-        self.shell.measures.set_result(f"Prenda {status_pretty.lower()}", color)
-        self.shell.measures.set_measurements(eval_result["detalles"], mf, mp)
+            # 2. Actualizar pantalla Inspección y contadores reales del lote desde SQLite
+            self._inspecting = False
+            self.shell.inspection.set_busy(False)
+            panel = self.shell.inspection.panel
+            panel.set_result(status_pretty, color, huecos=total_huecos, corridos=total_corridos)
+            panel.update_measurements(eval_result["detalles"], mf, mp)
+            self.shell.inspection.set_last_garment(garment_record.as_dict())
+            self.shell.refresh_all_views()
 
-        self.shell.patterns.set_garment_image(self.frame_frontal)
-        self.shell.reports.set_reports([pdf_info])
+            # 3. Actualizar pantallas Defectos, Medidas, Patrones y Reportes
+            self.shell.defects.set_images(payload["defects_front"], payload["defects_back"])
+            self.shell.defects.set_summary(status_pretty, color, huecos=total_huecos, corridos=total_corridos)
 
-        # 5. Guardar también en historial CSV legado y enviar al PLC
-        metrics_combined["img_dir1"] = media_paths.get("img_frontal_orig", self.img_frontal_path)
-        metrics_combined["img_dir2"] = media_paths.get("img_posterior_orig", self.img_posterior_path)
-        self.data_manager.save_record(metrics_combined)
-        approved = eval_result["estado"] == "APROBADO"
-        if self.plc_real.is_connected:
-            self.plc_real.send_result(approved)
-        elif self._is_simulation():
-            self.plc_mock.send_result(approved)
-        else:
-            print("⚠️ [PLC] PLC real no conectado; resultado no enviado al PLC.")
-        print(f"✅ [CawaySoft] Inspección guardada en SQLite ({garment_record.codigo}): {eval_result['estado']}")
+            self.shell.measures.set_images(payload["measures_front"], payload["measures_back"])
+            self.shell.measures.set_spec(f"Talla {payload['size']} - {payload['gender'].lower()}")
+            self.shell.measures.set_result(f"Prenda {status_pretty.lower()}", color)
+            self.shell.measures.set_measurements(eval_result["detalles"], mf, mp)
+
+            self.shell.patterns.set_garment_image(payload["frame_frontal"])
+            self.shell.reports.set_reports([pdf_info])
+
+            # 4. Guardar historial CSV legado y enviar señal al PLC
+            metrics_combined = payload["metrics_combined"]
+            metrics_combined["img_dir1"] = media_paths.get("img_frontal_orig", self.img_frontal_path)
+            metrics_combined["img_dir2"] = media_paths.get("img_posterior_orig", self.img_posterior_path)
+            self.data_manager.save_record(metrics_combined)
+
+            approved = eval_result["estado"] == "APROBADO"
+            if self.plc_real.is_connected:
+                sent = self.plc_real.send_result(approved)
+                if not sent:
+                    self._logger.warning("Fallo al escribir resultado al PLC %s", self.plc_real.ip)
+                    QMessageBox.warning(
+                        self,
+                        "Aviso de PLC",
+                        f"La prenda {garment_record.codigo} se guardó, pero falló el envío al PLC ({self.plc_real.ip}).",
+                    )
+            elif self._is_simulation():
+                self.plc_mock.send_result(approved)
+            else:
+                self._logger.warning("PLC real desconectado; resultado de %s no enviado", garment_record.codigo)
+                print("⚠️ [PLC] PLC real no conectado; resultado no enviado al PLC.")
+
+            self._sync_hardware_badges()
+            self._logger.info("Inspección guardada en SQLite (%s): %s", garment_record.codigo, eval_result["estado"])
+            print(f"✅ [CawaySoft] Inspección guardada en SQLite ({garment_record.codigo}): {eval_result['estado']}")
+        except Exception as e:
+            self._inspecting = False
+            self.shell.inspection.set_busy(False)
+            self._logger.exception("Error guardando resultado de inspección")
+            QMessageBox.critical(
+                self,
+                "Error al guardar inspección",
+                f"El análisis terminó pero ocurrió un error al guardar los datos:\n{e}",
+            )
+
+    def _on_inspection_failed(self, err_msg: str):
+        self._inspecting = False
+        self.shell.inspection.set_busy(False)
+        self._logger.warning("Inspección no completada: %s", err_msg)
+        QMessageBox.warning(self, "Inspección no completada", err_msg)
 
     @staticmethod
     def _empty_metrics(corridos: int, huecos: int) -> dict:
-        d = {k: 0.0 for k in _MEASURE_KEYS}
+        d = {k: None for k in _MEASURE_KEYS}
         d["Conteo puntos corridos"] = corridos
         d["Conteo huecos"] = huecos
         return d
 
     def closeEvent(self, event):
+        if self._inspection_worker is not None and self._inspection_worker.isRunning():
+            self._inspection_worker.wait(2500)
         if self._plc_worker is not None and self._plc_worker.isRunning():
             self._plc_worker.wait(1500)
         if self.camera_hik and self.camera_hik.is_connected:

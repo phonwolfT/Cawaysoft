@@ -536,6 +536,15 @@ class HikCamera(BaseCamera):
                 return None
 
             if not self.capture_mode.lower().startswith("continua"):
+                # Vaciar posibles fotogramas rezagados en buffer tras un timeout previo
+                st_stale = MV_FRAME_OUT()
+                for _ in range(4):
+                    memset(byref(st_stale), 0, sizeof(MV_FRAME_OUT))
+                    if self.cam_obj.MV_CC_GetImageBuffer(st_stale, 0) == 0:
+                        self.cam_obj.MV_CC_FreeImageBuffer(st_stale)
+                    else:
+                        break
+
                 ret_trig = self.cam_obj.MV_CC_SetCommandValue("TriggerSoftware")
                 if ret_trig != 0:
                     self.last_error = f"Error enviando disparo software (0x{ret_trig & 0xFFFFFFFF:X})"
