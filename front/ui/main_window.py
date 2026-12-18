@@ -21,7 +21,7 @@ from ..core.reports.pdf_genrator import QualityReportGenerator
 from ..hardware.camera.mock_camera import MockCamera
 from ..hardware.camera.hik_camera import HikCamera
 from ..hardware.plc.mock_plc import MockPLC
-from ..hardware.plc.plc_client import PLCClient
+from ..hardware.plc.plc_client import PLCClient, PLCWorker
 
 from back.db.connection import DatabaseConnection
 from back.db.repository import QualityRepository
@@ -292,6 +292,11 @@ class MainWindow(QMainWindow):
         self.plc_real = PLCClient()
         self.plc = self.plc_mock
         self._plc_worker = None
+        self._plc_monitor_thread = None
+        self._plc_monitor_worker = None
+        self.captura_final = False
+        self.voltear_imagen = False
+        self.flg_ciclo_cama = False
         self._inspection_worker = None
         self._inspecting = False
 
@@ -434,6 +439,9 @@ class MainWindow(QMainWindow):
     def _on_inspection_reset(self):
         self.frame_frontal = None
         self.frame_posterior = None
+        self.flg_ciclo_cama = False
+        self.captura_final = False
+        self.voltear_imagen = False
 
     def _is_simulation(self) -> bool:
         return self.current_camera is self.camera_mock
@@ -463,42 +471,81 @@ class MainWindow(QMainWindow):
 
     # ---- Captura de foto frontal / posterior (Simulación o Cámara Hikrobot) ----
     def _take_front(self):
+        if self._inspecting or self.flg_ciclo_cama:
+            return
+
+        frame = None
         if self._is_simulation():
             if os.path.exists(self.img_frontal_path):
-                self.frame_frontal = cv2.imread(self.img_frontal_path)
-                if self.frame_frontal is not None:
-                    self.shell.inspection.set_front_image(self.frame_frontal)
+                frame = cv2.imread(self.img_frontal_path)
+                if frame is not None:
                     print(f"📷 [CawaySoft] Foto frontal cargada (Simulación): {self.img_frontal_path}")
             else:
                 QMessageBox.warning(
                     self, "Imagen no encontrada", f"No existe la imagen de prueba:\n{self.img_frontal_path}"
                 )
+                return
+        else:
+            frame = self._capture_from_real_camera("frontal")
+            if frame is not None:
+                print(f"📷 [CawaySoft] Foto frontal capturada desde Hikrobot ({frame.shape[1]}x{frame.shape[0]})")
+
+        if frame is None:
             return
 
-        frame = self._capture_from_real_camera("frontal")
-        if frame is not None:
-            self.frame_frontal = frame
-            self.shell.inspection.set_front_image(self.frame_frontal)
-            print(f"📷 [CawaySoft] Foto frontal capturada desde Hikrobot ({frame.shape[1]}x{frame.shape[0]})")
+        self.frame_frontal = frame
+        self.shell.inspection.set_front_image(self.frame_frontal)
 
-    def _take_back(self):
+        # Si el PLC LOGO! real está conectado, tras guardar la 1.ª foto ordenar volteo de cama (VM0.1 = True)
+        if self.plc_real.is_connected:
+            self.captura_final = False
+            self._notificar_plc_tras_disparo()
+
+    def _take_back(self, from_plc: bool = False):
+        if self._inspecting:
+            return
+
+        frame = None
         if self._is_simulation():
             if os.path.exists(self.img_posterior_path):
-                self.frame_posterior = cv2.imread(self.img_posterior_path)
-                if self.frame_posterior is not None:
-                    self.shell.inspection.set_back_image(self.frame_posterior)
+                frame = cv2.imread(self.img_posterior_path)
+                if frame is not None:
                     print(f"📷 [CawaySoft] Foto posterior cargada (Simulación): {self.img_posterior_path}")
             else:
                 QMessageBox.warning(
                     self, "Imagen no encontrada", f"No existe la imagen de prueba:\n{self.img_posterior_path}"
                 )
+        else:
+            frame = self._capture_from_real_camera("posterior")
+            if frame is not None:
+                print(f"📷 [CawaySoft] Foto posterior capturada desde Hikrobot ({frame.shape[1]}x{frame.shape[0]})")
+
+        if frame is None:
+            self.flg_ciclo_cama = False
+            self.captura_final = False
+            self.voltear_imagen = False
+            self.shell.inspection.set_busy(False)
             return
 
-        frame = self._capture_from_real_camera("posterior")
-        if frame is not None:
-            self.frame_posterior = frame
-            self.shell.inspection.set_back_image(self.frame_posterior)
-            print(f"📷 [CawaySoft] Foto posterior capturada desde Hikrobot ({frame.shape[1]}x{frame.shape[0]})")
+        # En la 2.ª foto tras el volteo de cama (VM0.2), rotar la imagen 180° y resetear el flag
+        if self.voltear_imagen:
+            frame = cv2.flip(frame, -1)
+            self.voltear_imagen = False
+
+        self.frame_posterior = frame
+        self.shell.inspection.set_back_image(self.frame_posterior)
+
+        # Si el PLC está conectado y cerramos el ciclo tras VM0.2, enviar fin de ciclo (VM0.3 = True)
+        if self.plc_real.is_connected and (from_plc or self.captura_final):
+            self.captura_final = True
+            self._notificar_plc_tras_disparo()
+
+        self.flg_ciclo_cama = False
+        self.shell.inspection.set_busy(False)
+
+        # Si llegó del ciclo automático del PLC y ya están elegidos género/talla, disparar análisis automático
+        if from_plc and self.frame_frontal is not None and self.shell.inspection.panel.is_ready():
+            self.run_inspection()
 
     # ---- Configuración de Cámara ----
     def _on_camera_source_changed(self, source_text: str):
@@ -641,17 +688,107 @@ class MainWindow(QMainWindow):
         self._plc_worker.finished_result.connect(self._on_plc_connect_done)
         self._plc_worker.start()
 
+    def _start_plc_monitor(self):
+        """Arranca el hilo PLCWorker que monitorea flancos 0 -> 1 en Byte 0 (VM0.0-VM0.3) cada 100 ms."""
+        self._stop_plc_monitor()
+        self._plc_monitor_thread = QThread(self)
+        self._plc_monitor_worker = PLCWorker(self.plc_real, poll_interval=0.1)
+        self._plc_monitor_worker.moveToThread(self._plc_monitor_thread)
+        self._plc_monitor_worker.senal_disparo.connect(self._lecturas_plc)
+        self._plc_monitor_thread.started.connect(self._plc_monitor_worker.run)
+        self._plc_monitor_thread.start()
+        self._logger.info("Monitoreo PLC LOGO! (VM0.0-VM0.3) iniciado cada 100 ms")
+
+    def _stop_plc_monitor(self):
+        """Detiene de forma limpia el hilo de monitoreo PLCWorker."""
+        if self._plc_monitor_worker is not None:
+            self._plc_monitor_worker.stop()
+        if self._plc_monitor_thread is not None:
+            if self._plc_monitor_thread.isRunning():
+                self._plc_monitor_thread.quit()
+                self._plc_monitor_thread.wait(1500)
+            try:
+                self._plc_monitor_thread.started.disconnect()
+            except TypeError:
+                pass
+        self._plc_monitor_worker = None
+        self._plc_monitor_thread = None
+
+    def _lecturas_plc(self, value: str):
+        """Maneja los flancos de subida entrantes del PLC Siemens LOGO! (VM0.0 - VM0.3)."""
+        if not self.plc_real or not self.plc_real.is_connected:
+            return
+        self._logger.info("Señal PLC recibida: %s", value)
+        print(f"📡 [PLC LOGO!] Señal recibida: {value}")
+
+        if value == "VM0.0":  # Inicio / Foto 1 (Frontal)
+            self.plc_real.write_vm_bool(0, 0, False)
+            if self._inspecting or self.flg_ciclo_cama:
+                return
+            # Si había una prenda ya terminada en pantalla, limpiar antes de tomar la nueva
+            if self.shell.inspection._last_garment is not None or self.shell.inspection.panel._has_result:
+                self.shell.inspection.reset_inspection(clear_spec=False)
+            self._take_front()
+        elif value == "VM0.1":  # Confirmación cambio de cama -> bajar pulso a False
+            self.plc_real.write_vm_bool(0, 1, False)
+            if self.flg_ciclo_cama:
+                self.shell.inspection.set_busy(
+                    True,
+                    "Volteando cama en PLC... esperando señal VM0.2",
+                    button_text="Volteando cama...",
+                )
+        elif value == "VM0.2":  # Cama volteada -> Foto 2 (Posterior) rotada 180°
+            self.flg_ciclo_cama = False
+            self.captura_final = True
+            self.voltear_imagen = True
+            self._take_back(from_plc=True)
+        elif value == "VM0.3":  # Fin de ciclo -> bajar pulso a False
+            self.plc_real.write_vm_bool(0, 3, False)
+
+    def _notificar_plc_tras_disparo(self):
+        """Envía al PLC LOGO! la señal correspondiente a la fase del ciclo (VM0.1 o VM0.3)."""
+        if not self.plc_real or not self.plc_real.is_connected:
+            return
+        if not self.captura_final:
+            # Después de Foto 1 -> pedir al PLC que voltee la prenda (VM0.1 = True)
+            self.flg_ciclo_cama = True
+            self.shell.inspection.set_busy(
+                True,
+                "Volteando cama en PLC... esperando señal VM0.2",
+                button_text="Volteando cama...",
+            )
+            ok, msg = self.plc_real.write_vm_bool(0, 1, True)
+            self._logger.info("Orden volteo cama VM0.1=True -> %s (%s)", ok, msg)
+            if not ok:
+                self.flg_ciclo_cama = False
+                self.shell.inspection.set_busy(False)
+                QMessageBox.warning(self, "Error PLC", f"No se pudo ordenar el volteo de cama (VM0.1):\n{msg}")
+        else:
+            # Después de Foto 2 -> avisar fin de ciclo (VM0.3 = True)
+            ok, msg = self.plc_real.write_vm_bool(0, 3, True)
+            self._logger.info("Orden fin de ciclo VM0.3=True -> %s (%s)", ok, msg)
+            self.captura_final = False
+            if not ok:
+                QMessageBox.warning(self, "Error PLC", f"No se pudo enviar fin de ciclo (VM0.3):\n{msg}")
+
     def _on_plc_connect_done(self, ok: bool, msg: str):
         self.shell.settings.set_plc_busy(False)
         if ok:
             self.plc = self.plc_real
-            self.shell.settings.set_plc_status(msg, ok=True)
+            self._start_plc_monitor()
+            self.shell.settings.set_plc_status(f"{msg} · Monitoreo activo", ok=True)
         else:
             self.shell.settings.set_plc_status(msg, ok=False)
         self._sync_hardware_badges()
 
     def _on_plc_disconnect(self):
+        self._stop_plc_monitor()
         self.plc_real.disconnect()
+        if self.flg_ciclo_cama:
+            self.flg_ciclo_cama = False
+            self.captura_final = False
+            self.voltear_imagen = False
+            self.shell.inspection.set_busy(False)
         if self._is_simulation():
             self.plc = self.plc_mock
             self.shell.settings.set_plc_status("Desconectado (Simulación activa)", ok=None)
@@ -693,8 +830,17 @@ class MainWindow(QMainWindow):
         return kpts, df_h, df_c, metrics, n_h, n_c
 
     def run_inspection(self):
-        """Lanza el análisis completo (Frontal + Posterior) en segundo plano sin congelar la interfaz."""
-        if self._inspecting or self.frame_frontal is None or self.frame_posterior is None:
+        """Lanza el ciclo automático con PLC (si faltan fotos) o el análisis completo en segundo plano."""
+        if self._inspecting or self.flg_ciclo_cama:
+            return
+
+        # Con PLC conectado, un solo clic en 'Disparar inspección' inicia el ciclo completo:
+        # Foto frontal -> volteo PLC (VM0.1) -> espera VM0.2 -> foto posterior 180° + VM0.3 -> análisis IA.
+        if self.plc_real.is_connected and (self.frame_frontal is None or self.frame_posterior is None):
+            self._take_front()
+            return
+
+        if self.frame_frontal is None or self.frame_posterior is None:
             return
 
         panel = self.shell.inspection.panel
@@ -839,6 +985,7 @@ class MainWindow(QMainWindow):
         return d
 
     def closeEvent(self, event):
+        self._stop_plc_monitor()
         if self._inspection_worker is not None and self._inspection_worker.isRunning():
             self._inspection_worker.wait(2500)
         if self._plc_worker is not None and self._plc_worker.isRunning():

@@ -149,12 +149,20 @@ class InspectionPage(QWidget):
             self._lbl_plc_badge.setText(f"● {plc_text}")
             self._lbl_plc_badge.setStyleSheet(_pill_style("#FEE2E2", "#991B1B", "#EF4444"))
 
-    def set_busy(self, busy: bool, message: str = "") -> None:
+        # Con PLC conectado, el disparo automático controla ambas capturas y el volteo:
+        # ocultamos los botones manuales individuales para simplificar la operación.
+        if self.card_front.button is not None:
+            self.card_front.button.setVisible(not plc_connected)
+        if self.card_back.button is not None:
+            self.card_back.button.setVisible(not plc_connected)
+        self.panel.set_auto_plc_mode(plc_connected)
+
+    def set_busy(self, busy: bool, message: str = "", button_text: str = "Analizando...") -> None:
         if self.card_front.button is not None:
             self.card_front.button.setEnabled(not busy)
         if self.card_back.button is not None:
             self.card_back.button.setEnabled(not busy)
-        self.panel.set_busy(busy, message)
+        self.panel.set_busy(busy, message, button_text=button_text)
 
     def set_last_garment(self, garment: dict) -> None:
         """Guarda la última prenda inspeccionada y habilita el acceso directo a su detalle."""

@@ -93,6 +93,57 @@ class TestCoreVisionAndConfig(unittest.TestCase):
             resolved = resolve_media_path(rel, root_dir=root)
             self.assertEqual(Path(resolved), sample.resolve())
 
+    def test_plc_vm_bool_read_write_and_worker_edge_detection(self):
+        from front.hardware.plc.plc_client import PLCClient, PLCWorker
+
+        class FakeSnap7Client:
+            def __init__(self):
+                self.vm = bytearray(4)
+
+            def db_read(self, db_num, start, size):
+                assert db_num == 1
+                return bytearray(self.vm[start:start + size])
+
+            def db_write(self, db_num, start, data):
+                assert db_num == 1
+                self.vm[start:start + len(data)] = data
+                return 0
+
+        plc = PLCClient()
+        # Cuando está desconectado, write_vm_bool siempre devuelve tupla (False, msg)
+        ok, msg = plc.write_vm_bool(0, 1, True)
+        self.assertFalse(ok)
+        self.assertIn("no conectado", msg.lower())
+
+        # Con cliente conectado simulado: leer/escribir bits VM0.0..VM0.3
+        fake = FakeSnap7Client()
+        plc.client = fake
+        plc.is_connected = True
+
+        ok, _ = plc.write_vm_bool(0, 1, True)
+        self.assertTrue(ok)
+        self.assertTrue(plc.read_vm_bool(0, 1))
+        self.assertFalse(plc.read_vm_bool(0, 0))
+
+        # Probar detección por flancos 0 -> 1 en PLCWorker
+        worker = PLCWorker(plc, poll_interval=0.02)
+        emitted = []
+        worker.senal_disparo.connect(emitted.append)
+
+        # Estado inicial con VM0.1=1 -> debe emitir solo VM0.1 una vez (no repetir mientras siga en 1)
+        fake.vm[0] = 0b00000010
+        byte_actual = plc.read_vm_byte(0)
+        flancos = byte_actual & ~worker.byte_anterior
+        worker.byte_anterior = byte_actual
+        self.assertEqual(flancos, 0x02)
+
+        # Subir VM0.2 mientras VM0.1 sigue en 1 -> solo flanco en VM0.2 (0x04)
+        fake.vm[0] = 0b00000110
+        byte_actual = plc.read_vm_byte(0)
+        flancos = byte_actual & ~worker.byte_anterior
+        worker.byte_anterior = byte_actual
+        self.assertEqual(flancos, 0x04)
+
 
 if __name__ == "__main__":
     unittest.main()

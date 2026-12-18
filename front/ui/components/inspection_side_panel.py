@@ -38,6 +38,7 @@ class InspectionSidePanel(QWidget):
         self._has_result = False
         self._garment_code: Optional[str] = None
         self._busy = False
+        self._auto_plc_mode = False
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -116,7 +117,14 @@ class InspectionSidePanel(QWidget):
         self._frontal_ok, self._posterior_ok = frontal, posterior
         self._refresh()
 
+    def set_auto_plc_mode(self, enabled: bool) -> None:
+        """Cuando el PLC está conectado, basta elegir género y talla para disparar el ciclo completo."""
+        self._auto_plc_mode = bool(enabled)
+        self._refresh()
+
     def is_ready(self) -> bool:
+        if self._auto_plc_mode:
+            return self.spec.is_complete()
         return self._frontal_ok and self._posterior_ok and self.spec.is_complete()
 
     def set_result(self, status: str, color: str = None, huecos: int = 0, corridos: int = 0) -> None:
@@ -149,8 +157,8 @@ class InspectionSidePanel(QWidget):
         self.table.table.setVisible(has_rows)
         self.lbl_empty.setVisible(not has_rows)
 
-    def set_busy(self, busy: bool, message: str = "") -> None:
-        """Bloquea controles y muestra progreso mientras corre el análisis en segundo plano."""
+    def set_busy(self, busy: bool, message: str = "", button_text: str = "Analizando...") -> None:
+        """Bloquea controles y muestra progreso mientras corre el análisis o el volteo de cama."""
         self._busy = busy
         self.spec.setEnabled(not busy)
         self.btn_view_detail.setEnabled(not busy)
@@ -158,7 +166,7 @@ class InspectionSidePanel(QWidget):
         if busy:
             self.btn_shoot.setVisible(True)
             self.btn_shoot.setEnabled(False)
-            self.btn_shoot.setText("Analizando...")
+            self.btn_shoot.setText(button_text)
             self.btn_view_detail.setVisible(False)
             self.btn_new_garment.setVisible(False)
             self.lbl_hint.setVisible(True)
@@ -183,17 +191,21 @@ class InspectionSidePanel(QWidget):
         ready = self.is_ready()
         self.btn_shoot.setEnabled(ready)
         if ready:
-            self.lbl_hint.setText("Todo listo para inspeccionar.")
+            if self._auto_plc_mode:
+                self.lbl_hint.setText("Todo listo · Disparar ejecuta foto frontal, volteo PLC, posterior y análisis.")
+            else:
+                self.lbl_hint.setText("Todo listo para inspeccionar.")
             self._sync_action_buttons()
             return
 
         parts = []
-        if not self._frontal_ok and not self._posterior_ok:
-            parts.append("tomar la foto frontal y posterior")
-        elif not self._frontal_ok:
-            parts.append("tomar la foto frontal")
-        elif not self._posterior_ok:
-            parts.append("tomar la foto posterior")
+        if not self._auto_plc_mode:
+            if not self._frontal_ok and not self._posterior_ok:
+                parts.append("tomar la foto frontal y posterior")
+            elif not self._frontal_ok:
+                parts.append("tomar la foto frontal")
+            elif not self._posterior_ok:
+                parts.append("tomar la foto posterior")
 
         missing_sel = []
         if self.spec.gender() is None:
