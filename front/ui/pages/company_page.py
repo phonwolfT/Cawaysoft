@@ -75,7 +75,7 @@ class CompanyPage(QWidget):
 
         top_row = QHBoxLayout()
         self._header = PageHeader("Empresa", "Lotes de prendas de esta empresa. Abre uno para ver sus prendas.")
-        self.btn_new = ActionButton("Nueva inspección", on_click=self._open_session_dialog)
+        self.btn_new = ActionButton("Nuevo Lote", on_click=self._open_session_dialog)
         self.btn_new.setFixedWidth(170)
         top_row.addWidget(self._header, 1)
         top_row.addWidget(self.btn_new, 0, Qt.AlignmentFlag.AlignVCenter)
